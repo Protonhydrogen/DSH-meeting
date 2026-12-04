@@ -20,7 +20,7 @@ def head(store,segment_id,field):
     return dict(row) if row else dict(value=None,revision=0,undo_stack='[]')
 
 def field_name(field):
-    if field != 'transcript' and not re.fullmatch(r'translation:[a-z]{2,8}(?:-[a-z0-9]{2,8})?',field or ''):raise ValueError('Invalid review field')
+    if field not in ('transcript','speaker') and not re.fullmatch(r'translation:[a-z]{2,8}(?:-[a-z0-9]{2,8})?',field or ''):raise ValueError('Invalid review field')
     return field
 
 def save_batch(store,items,*,limit=100):
@@ -34,6 +34,9 @@ def save_batch(store,items,*,limit=100):
             if not conn.execute('SELECT 1 FROM segments WHERE session_id=? AND segment_id=? AND superseded_by IS NULL',(store.session_id,sid)).fetchone():raise ValueError('Segment not found or superseded')
             value=item.get('value')
             if not isinstance(value,str) or len(value)>30000:raise ValueError('Text must be at most 30,000 characters')
+            if field=='speaker':
+                from .meeting_speakers import validate_speaker
+                validate_speaker(store,value)
             old=head(store,sid,field)
             if field=='transcript':
                 ai=conn.execute('SELECT corrected FROM transcript_edits WHERE session_id=? AND segment_id=?',(store.session_id,sid)).fetchone()
@@ -60,6 +63,8 @@ def undo(store,segment_id,field,revision):
     return details(store,[segment_id])
 
 def overlay(store,rows):
+    from .meeting_speakers import project
+    project(store,rows)
     overrides={}
     for h in store.db.query('SELECT * FROM review_heads WHERE session_id=?',(store.session_id,)):
         overrides.setdefault(h['segment_id'],{})[h['field']]=dict(h)
@@ -69,6 +74,9 @@ def overlay(store,rows):
         transcript=fields.get('transcript',{})
         if transcript.get('value') is not None:
             row['raw_text']=row.get('raw_text',row['text']);row['ai_text']=row['text'];row['text']=transcript['value'];row['human_confirmed']=True
+        speaker=fields.get('speaker',{})
+        if speaker.get('value') is not None:
+            row['speaker_id']=speaker['value'];row['speaker_source']='manual';row['speaker_boundary']=False
         confirmed={f.split(':',1)[1]:h['value'] for f,h in fields.items() if f.startswith('translation:') and h['value'] is not None}
         if confirmed:row['confirmed_translations']=confirmed
     return rows

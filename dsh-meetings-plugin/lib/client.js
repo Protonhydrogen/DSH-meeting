@@ -3,17 +3,103 @@ window.__ModuleLoader__.load({id:'dsh-meetings',factory:(require)=>{
  const inject=['slots','layout','sessions','uiConversation','configForms','locale'];
  const LIVE_RUN=new Set(['starting','running','cancelling','saving','verifying']);
  const {resolveSlotLabel}=require('@deepseek-ai/dsh-client-ui-slots');
- const css=`.dsh-meetings{height:100%;width:100%;min-width:0;min-height:0;display:flex;flex:1;flex-direction:column;background:var(--dsw-alias-bg-base,#fff);color:var(--dsw-alias-label-primary,#243047);padding-top:var(--dsh-frame-top-clearance,0)}.dsh-meetings>header{display:flex;gap:12px;align-items:center;padding:10px 18px;border-bottom:1px solid var(--dsw-alias-border-l2,#edf0f4);flex-shrink:0}.dsh-meetings>header strong{margin-right:auto}.dsh-meetings>header button,.meeting-connection-error button{border:1px solid var(--dsw-alias-border-l3,#e4e8f0);border-radius:7px;background:var(--dsw-alias-bg-layer-1,#fff);padding:6px 11px;color:var(--dsw-alias-label-secondary,#35425b);cursor:pointer}.dsh-meetings-body{display:flex;flex:1;min-height:0;min-width:0;overflow-x:auto;overflow-y:hidden}.dsh-meetings-body>iframe{border:0;flex:1 0 400px;min-width:360px;height:100%;background:var(--dsw-alias-bg-base,#fff)}.meeting-chat-resizer{width:6px;flex:0 0 6px;cursor:col-resize;background:var(--dsw-alias-bg-layer-2,#f7f9fd);touch-action:none}.dsh-meetings-native-chat[hidden],.meeting-chat-resizer[hidden]{display:none}.meeting-chat-resizer:hover,.meeting-chat-resizer:focus{background:var(--dsw-alias-interactive-bg-hover-accent,#c8c4ed);outline:0}.dsh-meetings-native-chat{width:var(--meeting-chat-width,480px);flex:0 0 var(--meeting-chat-width,480px);height:100%;min-height:0;min-width:0;display:flex;flex-direction:column;overflow:hidden;border-left:1px solid var(--dsw-alias-border-l2,#edf0f4);background:var(--dsw-alias-bg-base,#fff);color:var(--dsw-alias-label-primary,#243047)}.meeting-connection-error{padding:10px 18px;color:var(--dsw-alias-state-error-primary,#a53434);white-space:pre-wrap}.meeting-native-tabs{display:flex;gap:16px;padding:9px 16px 0;flex-shrink:0;border-bottom:1px solid var(--dsw-alias-border-l2,#edf0f4)}.meeting-native-tabs>button{background:transparent;border:0;border-bottom:2px solid transparent;padding:7px 0;color:var(--dsw-alias-label-tertiary,#838b9a);font:inherit;cursor:pointer}.meeting-native-tabs>button[aria-selected=true]{color:var(--dsw-alias-brand-primary,#4476e8);border-bottom-color:var(--dsw-alias-brand-primary,#4476e8)}.meeting-chat-empty,.meeting-empty{padding:24px;color:var(--dsw-alias-label-tertiary,#7a8494);font:14px/1.7 system-ui,sans-serif}.meeting-chat-notice{display:flex;gap:8px;align-items:center;flex-shrink:0;padding:8px 14px;border-bottom:1px solid var(--dsw-alias-border-l2,#edf0f4);background:var(--dsw-alias-state-warn-tertiary,#fff6e8);color:var(--dsw-alias-label-secondary,#35425b);font:12px/1.5 system-ui,sans-serif}.meeting-chat-notice>span{margin-right:auto}.meeting-chat-notice button{border:1px solid var(--dsw-alias-border-l3,#e4e8f0);border-radius:6px;background:var(--dsw-alias-bg-layer-1,#fff);padding:4px 9px;color:var(--dsw-alias-label-secondary,#35425b);cursor:pointer;font:inherit}`;
+ const css=`.dsh-meetings{height:100%;width:100%;min-width:0;min-height:0;display:flex;flex:1;flex-direction:column;background:var(--dsw-alias-bg-base,#fff);color:var(--dsw-alias-label-primary,#243047);padding-top:var(--dsh-frame-top-clearance,0)}.dsh-meetings>header{display:flex;gap:8px;align-items:center;width:100%;box-sizing:border-box;padding:0 14px;min-height:38px;border-bottom:1px solid var(--dsw-alias-border-l2,#edf0f4);flex-shrink:0}.dsh-meetings>header strong{flex:1 1 0;min-width:0;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;font-size:15px;line-height:1.3;font-weight:600}.dsh-meetings-body{position:relative;display:flex;flex:1;min-height:0;min-width:0;overflow:hidden}.dsh-meetings-body>iframe{border:0;flex:1 1 auto;min-width:300px;height:100%;background:var(--dsw-alias-bg-base,#fff)}.meeting-rail-toggle{position:absolute;top:22px;z-index:8;width:22px;height:22px;display:inline-grid;place-items:center;padding:0;border:1px solid var(--dsw-alias-border-l3,#e4e8f0);border-radius:999px;background:var(--dsw-alias-bg-layer-1,#fff);color:var(--dsw-alias-label-tertiary,#838b9a);box-shadow:0 1px 4px rgba(24,29,44,.12);cursor:pointer;transition:color .14s ease,border-color .14s ease,background .14s ease}.meeting-rail-toggle:hover{color:var(--dsw-alias-brand-primary,#4476e8);border-color:var(--dsw-alias-interactive-bg-hover-accent,#c8c4ed);background:var(--dsw-alias-bg-layer-2,#f7f9fd)}.meeting-rail-toggle svg{width:13px;height:13px;fill:none;stroke:currentColor;stroke-width:2.1;stroke-linecap:round;stroke-linejoin:round;transition:transform .16s ease}.meeting-rail-toggle[aria-expanded=false] svg{transform:rotate(180deg)}.meeting-chat-resizer{position:relative;width:6px;flex:0 0 6px;cursor:col-resize;background:transparent;touch-action:none;z-index:6}.meeting-chat-resizer::after{content:'';position:absolute;inset:0;margin:auto;width:1px;height:100%;background:var(--dsw-alias-border-l2,#edf0f4);transition:width .12s ease,background .12s ease}.meeting-chat-resizer:hover::after,.meeting-chat-resizer:focus-visible::after{width:2px;background:var(--dsw-alias-interactive-bg-hover-accent,#c8c4ed)}.meeting-chat-resizer:focus{outline:0}.dsh-meetings-native-chat[hidden],.meeting-chat-resizer[hidden]{display:none}.dsh-meetings-native-chat{width:var(--meeting-chat-width,480px);flex:0 0 var(--meeting-chat-width,480px);height:100%;min-height:0;min-width:0;display:flex;flex-direction:column;overflow:hidden;background:var(--dsw-alias-bg-base,#fff);color:var(--dsw-alias-label-primary,#243047)}.meeting-connection-error{padding:8px 16px;color:var(--dsw-alias-state-error-primary,#a53434);white-space:pre-wrap}.meeting-native-tabs{display:flex;align-items:stretch;gap:18px;min-height:44px;padding:0 16px 0 38px;flex-shrink:0;border-bottom:1px solid var(--dsw-alias-border-l2,#edf0f4)}.meeting-native-tabs>button{background:transparent;border:0;border-bottom:2px solid transparent;border-radius:0;padding:0 2px;color:var(--dsw-alias-label-tertiary,#838b9a);font:inherit;font-size:13.5px;white-space:nowrap;cursor:pointer}.meeting-native-tabs>button:hover{color:var(--dsw-alias-label-primary,#243047)}.meeting-native-tabs>button[aria-selected=true]{color:var(--dsw-alias-brand-primary,#4476e8);border-bottom-color:var(--dsw-alias-brand-primary,#4476e8);font-weight:600}.meeting-chat-empty,.meeting-empty{padding:20px;color:var(--dsw-alias-label-tertiary,#7a8494);font:14px/1.7 system-ui,sans-serif}.meeting-chat-notice{display:flex;gap:8px;align-items:center;flex-shrink:0;padding:7px 14px;border-bottom:1px solid var(--dsw-alias-border-l2,#edf0f4);background:var(--dsw-alias-state-warn-tertiary,#fff6e8);color:var(--dsw-alias-label-secondary,#35425b);font:12px/1.5 system-ui,sans-serif}.meeting-chat-notice>span{margin-right:auto}.meeting-chat-notice button{border:1px solid var(--dsw-alias-border-l3,#e4e8f0);border-radius:999px;background:var(--dsw-alias-bg-layer-1,#fff);padding:3px 10px;color:var(--dsw-alias-label-secondary,#35425b);cursor:pointer;font:inherit}.dsh-meetings ::-webkit-scrollbar{width:6px;height:6px}.dsh-meetings ::-webkit-scrollbar-track{background:transparent}.dsh-meetings ::-webkit-scrollbar-thumb{background:rgba(120,128,150,.38);border-radius:999px}.dsh-meetings ::-webkit-scrollbar-thumb:hover{background:rgba(120,128,150,.62)}`;
  async function api(path,data){const response=await fetch('meetings-api'+path,{method:data===undefined?'GET':'POST',headers:{'Content-Type':'application/json'},credentials:'same-origin',body:data===undefined?undefined:JSON.stringify(data)});const value=await response.json();if(!response.ok||value.ok===false)throw Error(value.error||'Meetings request failed');return value;}
+ const preferenceStyles=`
+.meeting-prefs{container-type:inline-size;width:100%;max-height:100%;min-height:0;overflow:auto;color:#24262a;font:14px/1.55 system-ui,sans-serif}
+.meeting-prefs *{box-sizing:border-box}.meeting-prefs form{width:min(100%,840px);margin:auto;padding:clamp(12px,4%,36px);display:grid;gap:18px}
+.meeting-prefs header,.meeting-prefs .pref-row,.meeting-prefs .template-nav{display:flex;align-items:center;justify-content:space-between;gap:16px}
+.meeting-prefs h2,.meeting-prefs h3,.meeting-prefs p{margin:0}.meeting-prefs h2{font-size:26px;letter-spacing:-.035em}.meeting-prefs h3{font-size:16px;margin-bottom:6px}
+.meeting-prefs p{color:#69707b;font-size:13px}.meeting-prefs section{min-width:0;border:1px solid #e5e7eb;background:#fff;border-radius:12px;padding:18px}
+.meeting-prefs .pref-row{padding:13px 0;border-bottom:1px solid #edf0f2}.meeting-prefs .pref-row:last-child{border:0;padding-bottom:0}
+.meeting-prefs button,.meeting-prefs summary,.meeting-prefs input,.meeting-prefs textarea{font:inherit;color:inherit}
+.meeting-prefs button{cursor:pointer;border:0;background:transparent;border-radius:10px;padding:6px 11px}.meeting-prefs button:disabled{cursor:default;opacity:.55}
+.meeting-prefs .pref-save{background:#25272b;color:white;font-weight:600;padding:9px 16px;white-space:nowrap}
+.meeting-prefs .segmented{display:inline-flex;flex-wrap:wrap;gap:3px;background:#f3f4f5;border-radius:11px;padding:3px}
+.meeting-prefs .segmented button[aria-pressed=true]{background:#fff;box-shadow:0 1px 4px #0002}
+.meeting-prefs .choice{position:relative;width:min(100%,245px);min-width:0}
+.meeting-prefs summary{cursor:pointer;list-style:none;display:flex;align-items:center;justify-content:space-between;gap:10px;border:1px solid #e5e7eb;border-radius:10px;padding:7px 12px;background:#fafafa;overflow-wrap:anywhere}
+.meeting-prefs summary::-webkit-details-marker{display:none}.meeting-prefs summary::after{content:'⌄'}.meeting-prefs .options{position:absolute;z-index:2;right:0;top:100%;width:100%;max-height:220px;overflow:auto;background:white;padding:4px;border:1px solid #e5e7eb;border-radius:10px;box-shadow:0 5px 16px #0001}
+.meeting-prefs .options button{display:block;text-align:left;width:100%;overflow-wrap:anywhere}.meeting-prefs .options button:hover,.meeting-prefs .options button[aria-pressed=true]{background:#f1f2f3}
+.meeting-prefs .switch{width:40px;height:24px;padding:3px;background:#ced2d6;border-radius:99px;flex:none}.meeting-prefs .switch::before{content:'';display:block;width:18px;height:18px;border-radius:50%;background:#fff;transition:transform .16s ease}
+.meeting-prefs .switch[aria-checked=true]{background:#31353b}.meeting-prefs .switch[aria-checked=true]::before{transform:translateX(16px)}
+.meeting-prefs textarea,.meeting-prefs input{width:100%;min-width:0;border:1px solid #e5e7eb;border-radius:10px;background:#fafafa;padding:10px 12px}.meeting-prefs input{max-width:300px}
+.meeting-prefs textarea{resize:vertical;min-height:155px;line-height:1.65;display:block;margin:12px 0}
+.meeting-prefs :focus-visible{outline:2px solid #64748b;outline-offset:2px}.meeting-prefs .template-nav,.meeting-prefs .variables{flex-wrap:wrap}.meeting-prefs .variables{display:flex;gap:6px;align-items:center;color:#646a73;font-size:12px}.meeting-prefs .variables button{background:#f2f3f4;border-radius:20px;font-family:monospace}
+.meeting-prefs .toast{position:sticky;bottom:10px;justify-self:center;background:#27292d;color:#fff;padding:8px 15px;border-radius:10px}
+.meeting-prefs .translation-target{animation:pref-reveal .15s ease-out}@keyframes pref-reveal{from{opacity:0;transform:translateY(-3px)}}
+@container(max-width:530px){.meeting-prefs .pref-row{align-items:flex-start;flex-direction:column;gap:6px}.meeting-prefs section{padding:12px}.meeting-prefs .choice,.meeting-prefs input{width:100%;max-width:none}.meeting-prefs header,.meeting-prefs .template-nav{flex-wrap:wrap;gap:8px}.meeting-prefs .options{position:static}}
+@media(prefers-reduced-motion:reduce){.meeting-prefs *{animation:none!important;transition:none!important}}
+`;
+ const templateNames={realtimeSummary:'实时总结',meetingMinutes:'会议纪要',speakerSummary:'发言人总结',sourceVerify:'核实来源'};
+ function MeetingsIcon(){return h('svg',{width:18,height:18,viewBox:'0 0 24 24',fill:'none',stroke:'currentColor',strokeWidth:1.5,'aria-hidden':true},h('rect',{x:4,y:3,width:16,height:18,rx:3}),h('path',{d:'M8 8h8M8 12h8M8 16h5'}));}
+ function MeetingSettings(){
+  const [prefs,setPrefs]=useState(null),[baseline,setBaseline]=useState(null),[catalog,setCatalog]=useState([]),[message,setMessage]=useState(''),[busy,setBusy]=useState(false);
+  const [active,setActive]=useState('realtimeSummary'),editor=useRef(null);
+  useEffect(()=>{
+   let live=true;
+   api('/settings').then(({catalog,prefs})=>{if(live){setCatalog(catalog);setPrefs(prefs);setBaseline(prefs);}}).catch(e=>{if(live)setMessage(e.message);});
+   return ()=>{live=false;};
+  },[]);
+  useEffect(()=>{if(message==='已保存'){const timeout=setTimeout(()=>setMessage(''),2600);return ()=>clearTimeout(timeout);}},[message]);
+  if(!prefs)return h('p',{role:'status'},message||'正在读取会议设置…');
+  const change=patch=>{setPrefs(old=>({...old,...patch}));setMessage('');};
+  const row=(label,control,hint)=>h('div',{className:'pref-row'},h('div',null,h('strong',null,label),hint&&h('p',null,hint)),control);
+  const button=(props,...children)=>h('button',{type:'button',disabled:busy,...props},...children);
+  function choice(key,label,options){
+   const value=prefs[key],selected=options.find(([id])=>value===id);
+   return h('details',{className:'choice',onBlur:e=>{if(!e.currentTarget.contains(e.relatedTarget))e.currentTarget.open=false;},onKeyDown:e=>{if(e.key==='Escape'){e.currentTarget.open=false;e.currentTarget.querySelector('summary').focus();}}},
+    h('summary',{'aria-label':label},selected?.[1]||'已选模型暂不可用'),
+    h('div',{className:'options'},options.map(([id,name])=>button({key:id,'aria-pressed':value===id,onClick:e=>{const details=e.currentTarget.closest('details');details.open=false;details.querySelector('summary').focus();change({[key]:id});}},name))));
+  }
+  const toggle=(key,label)=>button({className:'switch',role:'switch','aria-label':label,'aria-checked':prefs[key],onClick:()=>change({[key]:!prefs[key]})});
+  const segmented=(options,value,onSelect)=>h('div',{className:'segmented'},options.map(([id,name])=>button({key:id,'aria-pressed':value===id,onClick:()=>onSelect(id)},name)));
+  const models=catalog.flatMap(p=>p.models.map(m=>[JSON.stringify([p.id,m.id]),p.name+' · '+m.name]));
+  const routes=[...models,['direct','独立 API 配置']];
+  const directInput=(key,label,secret=false)=>row(label,h('input',{'aria-label':label,type:secret?'password':'text',required:!secret,autoComplete:'off',disabled:busy,value:prefs[key]||'',placeholder:secret?'留空沿用已有凭据':'',onChange:e=>change({[key]:e.target.value})}));
+  const defaults=prefs.templateDefaults||{},custom=prefs.templates||{},template=custom[active]||defaults[active]||'';
+  const writeTemplate=value=>change({templates:{...custom,[active]:value===defaults[active]?'':value}});
+  function insert(variable){
+   const area=editor.current,start=area.selectionStart,end=area.selectionEnd;
+   writeTemplate(template.slice(0,start)+variable+template.slice(end));
+   requestAnimationFrame(()=>{area.focus();area.setSelectionRange(start+variable.length,start+variable.length);});
+  }
+  async function save(e){
+   e.preventDefault();if(busy)return;setBusy(true);
+   try{const {templateDefaults,asrOptions,...settings}=prefs;const saved=await api('/settings',settings);setPrefs(saved);setBaseline(saved);setMessage('已保存');}
+   catch(e){setMessage(e.message);}finally{setBusy(false);}
+  }
+  const dirty=JSON.stringify(prefs)!==JSON.stringify(baseline);
+  return h('div',{className:'meeting-prefs'},h('form',{onSubmit:save},
+   h('header',null,h('div',null,h('h2',null,'Meetings'),h('p',null,'默认偏好与提示词模板，单次会议可在工作台临时覆盖')),h('button',{type:'submit',className:'pref-save',disabled:busy||!dirty},busy?'保存中…':dirty?'保存设置':'已保存')),
+   h('section',null,h('h3',null,'基础与转录偏好'),
+    row('默认会议类型',segmented([['academic','学术会议'],['general','普通会议']],prefs.defaultMeetingType,id=>change({defaultMeetingType:id})),'普通会议默认提取待办，学术会议默认关闭。'),
+    row('默认转录语言',choice('defaultTranscriptLanguage','默认转录语言',[['auto','自动识别 (中/英)'],['zh','中文'],['en','英文'],['zh-en','中英混合']])),
+    row('默认转写模型',choice('defaultAsrModel','默认转写模型',(prefs.asrOptions||[]).map(o=>[o.id,o.name]))),
+    row('默认开启实时翻译',toggle('defaultEnableTranslation','默认开启实时翻译')),
+    prefs.defaultEnableTranslation&&h('div',{className:'translation-target'},row('默认翻译目标语言',choice('defaultTranslationTarget','默认翻译目标语言',[['zh','译为中文'],['en','译为英文']])))),
+   h('section',null,h('h3',null,'模型与核实策略'),
+    row('实时总结模型',choice('realtimeModel','实时总结模型',routes),'使用 DSH「模型」中已配置的提供商和凭据'),
+    row('纪要与追问模型',choice('minutesModel','纪要与追问模型',[['follow_realtime','跟随实时模型'],...models])),
+    (prefs.realtimeModel==='direct'||prefs.minutesModel==='direct')&&h(React.Fragment,null,directInput('endpoint','API 基础地址'),directInput('model','模型 ID'),directInput('key','自定义接口密钥',true)),
+    row('核实来源允许联网检索',toggle('allowWebSearchForVerification','核实来源允许联网检索'),'仅用于「核实来源」与追问，实时总结默认只使用会内证据')),
+   h('section',null,h('h3',null,'提示词模板'),h('div',{className:'template-nav'},segmented(Object.entries(templateNames),active,setActive),
+    button({disabled:busy||!custom[active],onClick:()=>{if(window.confirm('恢复「'+templateNames[active]+'」的默认模板？'))writeTemplate('');}},'恢复默认')),
+    h('textarea',{ref:editor,disabled:busy,'aria-label':templateNames[active]+'模板',value:template,onChange:e=>writeTemplate(e.target.value)}),
+    h('div',{className:'variables'},'插入变量',['{{meeting_type}}','{{language}}'].map(v=>button({key:v,onClick:()=>insert(v)},v)))),
+   message&&h('div',{role:'status',className:'toast'},message)));
+ }
+
  function Workspace({ctx,renderSlot,SessionProvider}){
-  const [backend,setBackend]=useState(null),[error,setError]=useState(''),[meeting,setMeeting]=useState(null),[report,setReport]=useState(null),[chatBinding,setChatBinding]=useState(null),[width,setWidth]=useState(480),[chatOpen,setChatOpen]=useState(true),[chatDismissed,setChatDismissed]=useState(null);
-  const frame=useRef(null),selected=useRef(null),backendRef=useRef(null),reportRef=useRef(null),notified=useRef('');
+  const [backend,setBackend]=useState(null),[error,setError]=useState(''),[meeting,setMeeting]=useState(null),[report,setReport]=useState(null),[chatBinding,setChatBinding]=useState(null),[width,setWidth]=useState(480),[chatOpen,setChatOpen]=useState(false),[chatDismissed,setChatDismissed]=useState(null);
+  const frame=useRef(null),body=useRef(null),customWidth=useRef(false),selected=useRef(null),backendRef=useRef(null),reportRef=useRef(null),notified=useRef('');
   // Keep the last report belonging to the rendered meeting: selecting another
   // meeting clears ``report`` before effect cleanup, which must still know
   // whether the previous meeting owns a running analysis.
   if(report?.session_id===meeting?.session_id)reportRef.current=report;
   const themeProbe=useRef(null),pushTheme=useRef(()=>{});
-  useEffect(()=>{try{const saved=Number(localStorage.getItem('dsh-meetings.chat-width'));if(saved>=360&&saved<=1100)setWidth(saved);setChatOpen(localStorage.getItem('dsh-meetings.chat-open')!=='false');}catch{}},[]);
+  useEffect(()=>{try{const saved=Number(localStorage.getItem('dsh-meetings.chat-width'));if(saved>=360&&saved<=1100){customWidth.current=true;setWidth(saved);}setChatOpen(localStorage.getItem('dsh-meetings.chat-open')==='true');}catch{}},[]);
+  useEffect(()=>{if(chatOpen&&!customWidth.current&&body.current)setWidth(Math.max(360,Math.min(1100,Math.round(body.current.clientWidth/2))));},[chatOpen]);
   useEffect(()=>{const probe=document.createElement('span');probe.setAttribute('aria-hidden','true');probe.style.cssText='position:absolute;left:-9999px;top:0;width:0;height:0;overflow:hidden;pointer-events:none';document.body.append(probe);themeProbe.current=probe;return()=>{themeProbe.current=null;probe.remove();};},[]);
   useEffect(()=>{let last='';
    const push=force=>{const b=backendRef.current,f=frame.current;if(!b||!f||!f.contentWindow)return;const payload=readThemeTokens();if(!payload)return;const key=JSON.stringify(payload);if(!force&&key===last)return;last=key;f.contentWindow.postMessage({channel:'dsh-meetings',type:'theme',nonce:b.nonce,...payload},b.origin);};
@@ -60,7 +146,7 @@ window.__ModuleLoader__.load({id:'dsh-meetings',factory:(require)=>{
 
   useEffect(()=>{if(meeting?.session_id&&report?.session_id===meeting.session_id)post('analysis-result',{report});},[report,meeting?.session_id,backend]);
   function toggleChat(){const next=!chatOpen;setChatOpen(next);try{localStorage.setItem('dsh-meetings.chat-open',String(next));}catch{}}
-  function resize(value){const next=Math.max(360,Math.min(1100,value));setWidth(next);try{localStorage.setItem('dsh-meetings.chat-width',String(next));}catch{}}
+  function resize(value){const next=Math.max(360,Math.min(1100,value));customWidth.current=true;setWidth(next);try{localStorage.setItem('dsh-meetings.chat-width',String(next));}catch{}}
   function move(e){const handle=e.currentTarget;if(!handle.setPointerCapture)return;handle.setPointerCapture(e.pointerId);const x=e.clientX,start=width;handle.onpointermove=event=>resize(start+x-event.clientX);const stop=()=>{handle.onpointermove=null;handle.onpointerup=null;handle.onpointercancel=null;};handle.onpointerup=stop;handle.onpointercancel=stop;}
   async function boot(){try{setError('');const b=await api('/bootstrap',{}),u=new URL(b.origin);u.searchParams.set('embed','dsh');u.searchParams.set('parent',location.origin);u.searchParams.set('nonce',b.nonce);const hash=new URLSearchParams({token:b.token});try{const id=localStorage.getItem('dsh-meetings.selected');if(id&&/^[A-Za-z0-9_-]{1,100}$/.test(id))hash.set('session',id);}catch{}u.hash=hash.toString();b.frame_url=u.toString();backendRef.current=b;setBackend(b);}catch(e){setError(e.message);}}
   useEffect(()=>{boot();return()=>{backendRef.current=null;};},[]);
@@ -103,16 +189,16 @@ window.__ModuleLoader__.load({id:'dsh-meetings',factory:(require)=>{
    if(d.type==='selection-clear'){selected.current=null;setMeeting(null);setReport(null);setChatBinding(null);try{localStorage.removeItem('dsh-meetings.selected');}catch{}}
    if(d.type==='selection'&&/^[A-Za-z0-9_-]{1,100}$/.test(d.session_id)){const next={session_id:d.session_id,title:String(d.title||d.session_id),review_epoch:d.review_epoch,note_head:d.note_head??null,note_text:typeof d.note_text==='string'?d.note_text:null};if(selected.current?.session_id!==next.session_id){setReport(null);setChatBinding(null);}selected.current=next;setMeeting(next);try{localStorage.setItem('dsh-meetings.selected',next.session_id);}catch{}}
    if(d.type==='summary')return start('summary',{question:d.question||''});
-   if(d.type==='analysis-request'&&['summary','research'].includes(d.kind)&&typeof d.question==='string'&&d.question.length<=12000&&d.session_id===selected.current?.session_id)return start(d.kind,{question:d.question,request_id:d.request_id,template:d.template});
+   if(d.type==='analysis-request'&&['summary','profile','research'].includes(d.kind)&&typeof d.question==='string'&&d.question.length<=12000&&d.session_id===selected.current?.session_id)return start(d.kind,{question:d.question,request_id:d.request_id,template:d.template});
    if(d.type==='analysis-save')return saveEmbedded(d);
   };window.addEventListener('message',listener);return()=>window.removeEventListener('message',listener);},[]);
   useEffect(()=>{if(!meeting?.session_id)return;let live=true;const id=meeting.session_id;async function poll(){try{const status=await api('/agent/status?session_id='+encodeURIComponent(id));if(live&&selected.current?.session_id===id){setReport(status);if(status.run?.state==='completed'&&status.run.saved&&notified.current!==status.run.id){notified.current=status.run.id;post('refresh');}}}catch(e){if(live&&selected.current?.session_id===id)setError(e.message);}}poll();const timer=setInterval(poll,1800);return()=>{live=false;clearInterval(timer);};},[meeting?.session_id]);
   const bound=chatBinding?.meeting_id===meeting?.session_id?chatBinding:null;
   const chatDraft=report?.chat&&report.chat.state==='pending'&&chatDismissed!==(report.chat.turn??report.chat.chars)?report.chat:null;
   return h('section',{className:'dsh-meetings','aria-label':'Meetings 工作区',style:{'--meeting-chat-width':width+'px'}},
-   h('header',null,h('strong',null,'Meetings'),h('button',{'aria-expanded':chatOpen,'aria-controls':'dsh-meetings-native-chat',onClick:toggleChat},chatOpen?'收起 DSH 对话':'展开 DSH 对话'),h('button',{onClick:()=>ctx.layout.selectPanel(null)},'返回对话')),
+   h('header',null,h('strong',{title:meeting?.title||''},meeting?.title||'')),
    error&&h('div',{className:'meeting-connection-error',role:'alert'},error,' ',h('button',{onClick:boot},'重新连接')),
-   h('div',{className:'dsh-meetings-body'},backend?h('iframe',{ref:frame,src:backend.frame_url,title:'科研会议工作区',onLoad:()=>pushTheme.current(),sandbox:'allow-scripts allow-same-origin allow-forms allow-downloads',referrerPolicy:'no-referrer'}):h('div',{className:'meeting-empty'},'正在连接会议服务…'),
+   h('div',{className:'dsh-meetings-body',ref:body},h('button',{className:'meeting-rail-toggle','aria-expanded':chatOpen,'aria-controls':'dsh-meetings-native-chat','aria-label':chatOpen?'收起 DSH 对话栏':'展开 DSH 对话栏',title:chatOpen?'收起 DSH 对话栏':'展开 DSH 对话栏',style:{right:chatOpen?'calc(var(--meeting-chat-width) - 22px)':'4px',transform:'translate(0,-50%)'},onClick:toggleChat},h('svg',{viewBox:'0 0 24 24','aria-hidden':'true'},h('path',{d:'M9.5 6l6 6-6 6'}))),backend?h('iframe',{ref:frame,src:backend.frame_url,title:'科研会议工作区',onLoad:()=>pushTheme.current(),sandbox:'allow-scripts allow-same-origin allow-forms allow-downloads',referrerPolicy:'no-referrer'}):h('div',{className:'meeting-empty'},'正在连接会议服务…'),
     h('div',{className:'meeting-chat-resizer',hidden:!chatOpen,role:'separator',tabIndex:0,'aria-label':'调节 DSH 对话宽度','aria-orientation':'vertical','aria-valuenow':width,'aria-valuemin':360,'aria-valuemax':1100,onPointerDown:move,onKeyDown:e=>{if(['ArrowLeft','ArrowRight'].includes(e.key)){e.preventDefault();resize(width+(e.key==='ArrowLeft'?20:-20));}}}),
     h('aside',{className:'dsh-meetings-native-chat',id:'dsh-meetings-native-chat',hidden:!chatOpen,'aria-label':'DSH 原生对话'},
      chatDraft&&h('div',{className:'meeting-chat-notice',role:'status'},h('span',null,'对话已生成内容（'+chatDraft.chars+' 字）'+(chatDraft.error?' · 上次保存失败':'')),h('button',{onClick:saveChatDraft},'存为纪要'),h('button',{onClick:()=>setChatDismissed(chatDraft.turn??chatDraft.chars)},'忽略')),
@@ -126,7 +212,7 @@ window.__ModuleLoader__.load({id:'dsh-meetings',factory:(require)=>{
   useEffect(()=>{ctx.uiConversation.binding(sessionId).activate(current);},[sessionId,current,revision]);
   return h(React.Fragment,null,h('nav',{className:'meeting-native-tabs',role:'tablist','aria-label':'DSH 对话视图'},tabs.map(tab=>h('button',{key:tab.id,role:'tab','aria-selected':tab.id===current,onClick:()=>{ctx.uiConversation.binding(sessionId).activate(tab.id);actions.setView(tab.id);}},tab.label))),renderFactorySlot('conversation.content',{variant:'embedded',phase:'active',hero:false}));
  }
- function apply(ctx){ctx.effect(()=>{const style=document.createElement('style');style.textContent=css;document.head.append(style);return()=>style.remove();},'dsh-meetings: workspace styles');ctx.slots.inject('main',()=>ctx.slots.register({name:'main',key:'meetings',children:{'meetings.conversation':{kind:'single',scope:'session'}},inject:()=>({ctx})},Workspace));ctx.slots.inject('meetings.conversation',()=>{
+ function apply(ctx){ctx.slots.inject('settings.section',()=>ctx.slots.register({name:'settings.section',id:'dsh-meetings',order:46,label:'Meetings',icon:MeetingsIcon,inject:()=>({})},MeetingSettings));ctx.effect(()=>{const style=document.createElement('style');style.textContent=css+preferenceStyles;document.head.append(style);return()=>style.remove();},'dsh-meetings: workspace styles');ctx.slots.inject('main',()=>ctx.slots.register({name:'main',key:'meetings',children:{'meetings.conversation':{kind:'single',scope:'session'}},inject:()=>({ctx})},Workspace));ctx.slots.inject('meetings.conversation',()=>{
   let mounted,held;const sync=()=>{const store=ctx.slots.entries('conversation.session')[0]?.store;if(store===held)return;mounted?.();held=store;mounted=store?ctx.slots.register({name:'meetings.conversation',store,inject:()=>({ctx})},NativeConversation):undefined;};
   const off=ctx.slots.subscribe('conversation.session',sync);sync();return()=>{off();mounted?.();};
  });ctx.slots.inject('sidebar.panellist',()=>ctx.slots.register({name:'sidebar.panellist',id:'meetings',order:5,label:'Meetings'},()=>h('svg',{width:18,height:18,viewBox:'0 0 24 24',fill:'none',stroke:'currentColor',strokeWidth:1.5},h('rect',{x:4,y:3,width:16,height:18,rx:3}),h('path',{d:'M8 8h8M8 12h8M8 16h5'}))));}

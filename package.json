@@ -1,6 +1,6 @@
 {
   "name": "dsh-meetings",
-  "version": "0.4.4",
+  "version": "0.4.21",
   "description": "Local meeting recording, Whisper and Qwen transcription, and meeting notes in DeepSeek Harness.",
   "license": "MIT",
   "type": "module",
@@ -21,7 +21,9 @@
     "docs/setup.md",
     "docs/images",
     "README.md",
-    "LICENSE"
+    "LICENSE",
+    "config/chemistry-biology-glossary.json",
+    "config/dsh-note.schema.json"
   ],
   "repository": {
     "type": "git",
@@ -34,6 +36,7 @@
     "client": {
       "platform": "web",
       "inject": [
+        "@deepseek-ai/dsh-client-ui-settings",
         "@deepseek-ai/dsh-client-ui-layout",
         "@deepseek-ai/dsh-client-ui-sidebar",
         "@deepseek-ai/dsh-api-session-controller",

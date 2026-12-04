@@ -1,19 +1,17 @@
 "use strict";
-let timelineSignature='';
+let speakerFilterSignature='';
 function applyTranscriptFilters(){
- const query=$('transcript-search').value.trim().toLocaleLowerCase();let total=0,shown=0;
- for(const row of $('transcript').children){if(!row.classList.contains('segment'))continue;total++;const editing=row.contains($('review-editor'))&&!$('review-editor').hidden;const match=(!query||[...row.querySelectorAll('p')].some(p=>p.textContent.toLocaleLowerCase().includes(query)));row.hidden=!(editing||match);if(!row.hidden)shown++;}
- $('transcript-results').textContent=query?shown+' / '+total+' 段':total+' 段';
+ const query=$('transcript-search').value.trim().toLocaleLowerCase(),speaker=$('transcript-speaker').value;let total=0,shown=0;
+ const firstVisible=new Set();
+ for(const row of $('transcript').children){if(!row.classList.contains('segment'))continue;total++;const editing=!!row.querySelector('.paragraph-box.is-editing')||(row.contains($('review-editor'))&&!$('review-editor').hidden)||!!row.querySelector('[data-assignment-editor]');const match=(!speaker||row.dataset.speakerId===speaker)&&(!query||[...row.querySelectorAll('p,.paragraph-box')].some(p=>p.textContent.toLocaleLowerCase().includes(query)));row.hidden=!(editing||match);if(!row.hidden)shown++;
+  const turn=row.dataset.turnKey||row.dataset.key,heading=row.querySelector('.segment-meta'),first=!row.hidden&&!firstVisible.has(turn);if(first)firstVisible.add(turn);if(heading)heading.hidden=row.dataset.paragraphStyle==='true'?false:!first;row.classList.toggle('filtered-turn-start',first&&row.dataset.turnHeader==='false');
+ }
+ $('transcript-results').textContent=(query||speaker)?shown+' / '+total+' 段':total+' 段';
 }
-function updateTranscriptFilters(){applyTranscriptFilters();}
-$('transcript-search').addEventListener('input',applyTranscriptFilters);
-function renderMeetingTimeline(d){
- const duration=Math.max(1,meetingDuration||0,...d.segments.map(s=>s.end_ms)),items=[];
- for(const s of d.segments)items.push({kind:'speech',time:s.start_ms,label:'转录段落'});
- const book=typeof notebooks!=='undefined'?notebooks.get(d.session_id):null;
- if(book){for(const image of book.images||[])items.push({kind:'image-marker',time:image.time_ms,label:image.name});for(const match of book.text.matchAll(/\[(\d{1,5}):([0-5]\d)\]/g))items.push({kind:'note-marker',time:(Number(match[1])*60+Number(match[2]))*1000,label:'个人笔记'});}
- items.sort((a,b)=>a.time-b.time);const selected=items.filter(x=>x.time>=0&&x.time<=duration).slice(0,150),signature=JSON.stringify([d.session_id,duration,selected]);if(signature===timelineSignature)return;timelineSignature=signature;
- $('timeline-markers').replaceChildren(...selected.map(item=>{const button=document.createElement('button');button.type='button';button.className='timeline-marker '+item.kind;button.style.left=Math.min(99,100*item.time/duration)+'%';button.title=clock(item.time)+' · '+item.label;button.setAttribute('aria-label',button.title);button.onclick=()=>{seekMeeting(item.time);if(item.kind==='note-marker'||item.kind==='image-marker')$('notebook-time').value=clock(item.time);};return button;}));
+function updateTranscriptFilters(d){
+ const entries=[...new Set(d.segments.map(s=>s.effective_speaker_id||s.speaker_id||'speaker_unknown'))].map(id=>[id,speakerName(id)]),signature=JSON.stringify([d.session_id,entries]);
+ if(signature!==speakerFilterSignature){const old=$('transcript-speaker').value;$('transcript-speaker').replaceChildren(new Option('全部 Speaker',''),...entries.map(([id,name])=>new Option(name,id)));$('transcript-speaker').value=entries.some(([id])=>id===old)?old:'';speakerFilterSignature=signature;}
+ applyTranscriptFilters();
 }
-
-function clearMeetingTimeline(){timelineSignature='';$('timeline-markers').replaceChildren();$('transcript-search').value='';$('transcript-results').textContent='';}
+$('transcript-search').addEventListener('input',applyTranscriptFilters);$('transcript-speaker').addEventListener('change',applyTranscriptFilters);
+function clearMeetingTimeline(){speakerFilterSignature='';$('transcript-search').value='';$('transcript-speaker').replaceChildren(new Option('全部 Speaker',''));$('transcript-results').textContent='';}

@@ -472,7 +472,7 @@ def run_selftest(
     keep: bool = True,
     asr: str = "faster_whisper",
     wav: str | None = None,
-    diarization: str = "none",
+    diarization: str = "local_mfcc",
 ) -> dict[str, Any]:
     started = time.time()
     import copy

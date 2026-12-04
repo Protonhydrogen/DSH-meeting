@@ -29,6 +29,7 @@ from .service import (
     open_store,
     run_service,
     session_status,
+    set_speaker,
     start_session,
     stop_session,
     wait_until_ready,
@@ -127,6 +128,8 @@ def cmd_start(cfg, args) -> int:
         cfg.audio.device_id = args.device
     if args.model:
         cfg.asr.model = args.model
+    if args.diarization:
+        cfg.diarization.backend = args.diarization
     if args.language:
         cfg.asr.language_hints = [args.language]
     if args.upload_audio:
@@ -204,9 +207,16 @@ def cmd_stop(cfg, args) -> int:
 
 
 def cmd_boundary(cfg, args) -> int:
-    return _emit(args, mark_boundary(cfg, args.session_id, args.kind))
+    return _emit(args, mark_boundary(cfg, args.session_id, args.kind, args.speaker_id))
 
 
+def cmd_speaker(cfg, args) -> int:
+    info = set_speaker(cfg, args.session_id, args.speaker_id, args.name, args.source)
+    affected = info.get("turns") or []
+    human = f"{args.speaker_id} -> {args.name}（来源 {args.source}）"
+    if affected:
+        human += f"\n受影响轮次：{', '.join(affected)}（已生成新 revision，纪要会重算）"
+    return _emit(args, info, human)
 
 
 def cmd_transcript(cfg, args) -> int:
@@ -599,7 +609,7 @@ def cmd_doctor(cfg, args) -> int:
 def cmd_selftest(cfg, args) -> int:
     from .selftest import run_selftest
 
-    result = run_selftest(cfg, workdir=args.workdir, keep=args.keep, asr=args.asr, wav=args.wav, diarization="none")
+    result = run_selftest(cfg, workdir=args.workdir, keep=args.keep, asr=args.asr, wav=args.wav, diarization=args.diarization)
     code = 0 if result.get("ok") else 1
     if args.json:
         _print(result, as_json=True)
@@ -671,6 +681,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--asr", choices=["faster_whisper", "qwen3_asr", "mock", "azure"])
     p.add_argument("--model", help="faster-whisper 模型名，例如 small/medium")
     p.add_argument("--language", help="主语言提示，例如 zh 或 en")
+    p.add_argument("--diarization", choices=["none", "local_mfcc"])
     p.add_argument("--output-dir", help="会议输出根目录（默认 ./meetings）")
     p.add_argument("--upload-audio", action="store_true", help="确认允许云端 ASR 上传音频")
     p.add_argument("--ready-timeout", type=float, default=60.0)
@@ -692,7 +703,15 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("boundary", help="人工标记轮次/报告边界")
     p.add_argument("--session-id", required=True)
     p.add_argument("--kind", choices=["turn", "talk", "session"], default="turn")
+    p.add_argument("--speaker-id")
     p.set_defaults(func=cmd_boundary)
+
+    p = sub.add_parser("speaker", help="设置说话人显示名")
+    p.add_argument("--session-id", required=True)
+    p.add_argument("--speaker-id", required=True)
+    p.add_argument("--name", required=True)
+    p.add_argument("--source", choices=["manual", "agenda", "auto"], default="manual")
+    p.set_defaults(func=cmd_speaker)
 
     p = sub.add_parser("transcript", help="读取稳定转写")
     p.add_argument("--session-id", required=True)
@@ -795,6 +814,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--keep", action="store_true", help="保留自测产物")
     p.add_argument("--asr", choices=["faster_whisper", "mock"], default="faster_whisper")
     p.add_argument("--wav", help="使用已有音频替代内置合成音频")
+    p.add_argument("--diarization", choices=["none", "local_mfcc"], default="local_mfcc")
     p.set_defaults(func=cmd_selftest)
 
     return parser

@@ -19,6 +19,7 @@ import json
 import os
 import sqlite3
 import threading
+import time
 import uuid
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -26,6 +27,11 @@ from pathlib import Path
 from typing import Any, Iterable, Iterator, Sequence
 
 from . import SCHEMA_VERSION
+
+def connect_readonly(path):
+    """Use a bounded busy handler for readers without issuing write pragmas."""
+    return sqlite3.connect(path.resolve().as_uri()+'?mode=ro',uri=True,timeout=5.0)
+
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS transcript_edits (
@@ -308,10 +314,10 @@ class Database:
         if conn is None:
             conn = sqlite3.connect(str(self.path), timeout=30.0, isolation_level=None)
             conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA busy_timeout=30000")
             conn.execute("PRAGMA journal_mode=WAL")
             conn.execute("PRAGMA synchronous=NORMAL")
             conn.execute("PRAGMA foreign_keys=ON")
-            conn.execute("PRAGMA busy_timeout=30000")
             self._local.conn = conn
         return conn
 
@@ -324,7 +330,15 @@ class Database:
     @contextmanager
     def tx(self) -> Iterator[sqlite3.Connection]:
         conn = self.conn
-        conn.execute("BEGIN IMMEDIATE")
+        # Retry lock acquisition only. The transaction body executes exactly once.
+        for attempt in range(2):
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                break
+            except sqlite3.OperationalError as exc:
+                if attempt or getattr(exc,"sqlite_errorcode",0) & 255 not in (sqlite3.SQLITE_BUSY,sqlite3.SQLITE_LOCKED):
+                    raise
+                time.sleep(.05)
         try:
             yield conn
         except Exception:

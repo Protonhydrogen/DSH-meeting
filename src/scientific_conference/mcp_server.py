@@ -43,6 +43,7 @@ from .service import (
     mark_boundary,
     open_store,
     session_status,
+    set_speaker,
     start_session,
     stop_session,
 )
@@ -104,6 +105,7 @@ def build_server(cfg: Config) -> MCPServer:
         device_id: str = "default",
         language_hints: str = "",
         asr_backend: str = "",
+        diarization: str = "",
         output_dir: str = "",
         consent: bool = False,
         session_id: str = "",
@@ -119,6 +121,8 @@ def build_server(cfg: Config) -> MCPServer:
             local.asr.language_hints = [h.strip() for h in language_hints.split(",") if h.strip()]
         if asr_backend:
             local.asr.backend = asr_backend
+        if diarization:
+            local.diarization.backend = diarization
         info = start_session(
             local,
             session_id=session_id or None,
@@ -149,6 +153,45 @@ def build_server(cfg: Config) -> MCPServer:
                     presenter=presenter or "none", report_title=report_title or "none",
                     scheduled_for=scheduled_for, location=location)
 
+    @server.tool(name="conference.list_speaker_dossiers", description="读取会议的发言人目录与已保存的公开简介")
+    def list_speaker_dossiers_tool(session_id: str) -> dict[str, Any]:
+        from . import meeting_metadata, speaker_dossier
+        def run():
+            store = open_store(cfg, session_id)
+            try:
+                return {"session_id": session_id, "speakers": speaker_dossier.read(store),
+                        **meeting_metadata.read_schedule(store)}
+            finally:
+                store.db.close()
+        return safe(run)
+
+    @server.tool(name="conference.save_speaker_dossier", description="保存一位发言人的公开简介（按姓名匹配或新建；不录音）")
+    def save_speaker_dossier_tool(
+        session_id: str,
+        name: str,
+        affiliation: str = "",
+        homepage: str = "",
+        bio_markdown: str = "",
+        sources: list[dict[str, str]] | None = None,
+    ) -> dict[str, Any]:
+        from . import speaker_dossier
+        def run():
+            store = open_store(cfg, session_id)
+            try:
+                entry = speaker_dossier.upsert(store, name=name, affiliation=affiliation, homepage=homepage)
+                if bio_markdown.strip():
+                    cleaned = [{"title": str(item.get("title") or ""), "url": item["url"]}
+                               for item in (sources or [])
+                               if isinstance(item, dict) and isinstance(item.get("url"), str)][:speaker_dossier.MAX_SOURCES]
+                    entry = speaker_dossier.save_profile(store, entry["id"], bio_markdown,
+                                                         sources=cleaned, status="draft",
+                                                         generated_by="dsh_native")
+                return {"session_id": session_id, "speaker": entry,
+                        "speakers": speaker_dossier.read(store)}
+            finally:
+                store.db.close()
+        return safe(run)
+
     @server.tool(name="conference.status", description="查询录音、转写、纪要、积压与错误状态")
     def status_tool(session_id: str) -> dict[str, Any]:
         return safe(session_status, cfg, session_id)
@@ -157,9 +200,34 @@ def build_server(cfg: Config) -> MCPServer:
     def stop_tool(session_id: str, wait: bool = True, timeout_s: float = 180.0) -> dict[str, Any]:
         return safe(stop_session, cfg, session_id, timeout_s=timeout_s, wait=wait)
 
+    # -- boundaries and speakers -----------------------------------------
+    @server.tool(name="conference.speaker_profiles", description="List optional speaker vocabulary profiles; hints are not evidence")
+    def profiles_tool() -> dict[str, Any]:
+        from .glossary import catalog
+        return {'ok':True, **catalog()}
+
+    @server.tool(name="conference.select_profile", description="Switch the active recording to a speaker vocabulary profile and begin a new report; general clears manual speaker assignment")
+    def profile_tool(session_id: str, profile_id: str = 'general') -> dict[str, Any]:
+        def run():
+            from .glossary import profile
+            from .service import process_alive
+            selected = profile(profile_id)
+            store = open_store(cfg, session_id)
+            try:
+                if store.session()['state'] != 'recording' or not process_alive(store.session().get('pid')):
+                    raise ValueError('Speaker switching requires an active recording')
+                return {'control_id':store.push_control('profile', {'profile_id':selected['id']}), 'queued':True}
+            finally:
+                store.db.close()
+        return safe(run)
+
     @server.tool(name="conference.mark_boundary", description="人工标记 turn/talk/session 边界")
-    def boundary_tool(session_id: str, kind: str = "turn") -> dict[str, Any]:
-        return safe(mark_boundary, cfg, session_id, kind)
+    def boundary_tool(session_id: str, kind: str = "turn", speaker_id: str = "") -> dict[str, Any]:
+        return safe(mark_boundary, cfg, session_id, kind, speaker_id or None)
+
+    @server.tool(name="conference.set_speaker", description="设置说话人显示名，保留历史并产生新的转写 revision")
+    def speaker_tool(session_id: str, speaker_id: str, display_name: str, source: str = "manual") -> dict[str, Any]:
+        return safe(set_speaker, cfg, session_id, speaker_id, display_name, source)
 
     # -- events -----------------------------------------------------------
     @server.tool(name="conference.events_poll", description="按 seq 顺序拉取事件（至少一次投递，wait_ms<=25000）")

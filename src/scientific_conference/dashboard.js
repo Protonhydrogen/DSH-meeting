@@ -5,7 +5,12 @@ const token = fragment.get('token') || sessionStorage.getItem('conferenceToken')
 sessionStorage.setItem('conferenceToken', token);
 let selectionChosen=false;
 let captureReady=false;
-let liveAsr=null;
+const translationAttempts=new Set();
+let translationOptOut=new Set();
+try{translationOptOut=new Set(JSON.parse(localStorage.getItem('meeting-translation-off')||'[]'));}catch{}
+function setHistoryOpen(value,focus=false){document.body.classList.toggle('history-open',value);const button=$('history-toggle');if(button)button.setAttribute('aria-expanded',String(value));if(value&&focus)$('meeting-search')?.focus();}
+let liveAsr=null,liveCaptionState=null;
+window.addEventListener('conference:selection',()=>{liveCaptionState=null;for(const id of ['asr-final-text','asr-partial-text'])if($(id))$(id).textContent='';if($('asr-draft'))$('asr-draft').hidden=true;});
 const asrNames={faster_whisper:'Whisper · 分块',qwen3_asr:'Qwen3-ASR 0.6B · 流式'};
 function renderAsr(d=null){
   liveAsr=d;
@@ -28,15 +33,17 @@ function renderAsr(d=null){
   if(active&&d.live?.transcriber?.last_error&&current==='qwen3_asr')status+=' · 推理异常，录音继续：'+d.live.transcriber.last_error;
   if(!active&&value==='qwen3_asr')status='讲话中显示草稿，定稿后可按录音区间回听。';
   if($('asr-status').textContent!==status)$('asr-status').textContent=status;
-  const showCaption=active&&current==='qwen3_asr';
-  const draft=showCaption?d.live?.asr_partial||'':'';
+  if(d&&typeof captionState==='function')liveCaptionState=captionState(liveCaptionState,d);
+  const showCaption=!!d&&(active||!!liveCaptionState?.final||!!liveCaptionState?.draft);
   const caption=$('asr-draft'),captionText=$('asr-draft-text');
-  caption.hidden=!showCaption;
-  caption.classList.toggle('is-empty',!draft);
-  if(captionText.textContent!==draft){
-    captionText.textContent=draft;
-    captionText.scrollTop=captionText.scrollHeight;
-  }
+  caption.hidden=!showCaption;caption.classList.remove('is-empty');
+  const final=liveCaptionState?.final||'',draft=liveCaptionState?.draft||'';
+  if($('asr-final-text')){
+    if($('asr-final-text').textContent!==final)$('asr-final-text').textContent=final;
+    if($('asr-partial-text').textContent!==draft){$('asr-partial-text').textContent=draft;captionText.scrollTop=captionText.scrollHeight;}
+    $('asr-caption-state').textContent=draft?'正在转写…':active?'正在聆听':'最近定稿';
+  }else if(captionText.textContent!==[final,draft].filter(Boolean).join(' ')){captionText.textContent=[final,draft].filter(Boolean).join(' ');captionText.scrollTop=captionText.scrollHeight;}
+
 }
 let sid = fragment.get('session') || '', busy = false, lastTranscript = '', lastNotes = '', refreshing = false, translationOn = false, historySessions = new Map(), deleteTarget = null;
 const stateNames = {planned:'筹备中（未录音）',starting:'正在加载模型',recording:'● 正在录音',draining:'正在处理剩余音频',closed:'录音已结束',failed:'录音失败',interrupted:'进程已退出'};
@@ -45,20 +52,20 @@ function clock(ms) { const s=Math.max(0,Math.floor((ms||0)/1000)); return (Math.
 function error(text) { $('error').textContent=text; $('error').classList.toggle('show',!!text); }
 async function api(route, data) {
   const response = await fetch(route,{method:data?'POST':'GET',headers:{'X-Conference-Token':token,'Content-Type':'application/json'},body:data?JSON.stringify(data):undefined,signal:AbortSignal.timeout(15000)});
-  const result=await response.json(); if(!response.ok||result.ok===false) throw Error(result.error||'请求失败'); return result;
+  const result=await response.json(); if(!response.ok||result.ok===false) {const error=Error(result.error||'请求失败');error.status=response.status;error.data=result;throw error;} return result;
 }
-function selectSession(value,automatic=false) { if(!automatic)selectionChosen=true; if(sid!==value&&typeof clearMeetingTimeline==='function')clearMeetingTimeline();window.dispatchEvent(new CustomEvent('conference:selection',{detail:{session_id:value}})); if(sid!==value&&typeof resetPlayback==='function'){resetPlayback();clearMeetingMetadata();if(typeof clearReview==='function')clearReview();} if(typeof clearNotebook==='function'&&sid!==value)clearNotebook();sid=value; lastTranscript=''; lastNotes=''; const p=new URLSearchParams({token}); if(sid)p.set('session',sid); history.replaceState(null,'','#'+p); if(typeof renderMeetingList==='function')renderMeetingList(); }
+function selectSession(value,automatic=false) { if(!automatic)selectionChosen=true; if(sid!==value&&typeof clearMeetingTimeline==='function')clearMeetingTimeline();window.dispatchEvent(new CustomEvent('conference:selection',{detail:{session_id:value}})); if(sid!==value&&typeof resetPlayback==='function'){resetPlayback();clearMeetingMetadata();if(typeof clearReview==='function')clearReview();} if(typeof clearNotebook==='function'&&sid!==value)clearNotebook();if(sid!==value){const loading=document.createElement('div');loading.className='empty';loading.setAttribute('role','status');loading.textContent=value?'正在载入文字记录…':'选择会议后查看文字记录。';$('transcript').replaceChildren(loading);}sid=value; lastTranscript=''; lastNotes=''; const p=new URLSearchParams({token}); if(sid)p.set('session',sid); history.replaceState(null,'','#'+p); if(typeof renderMeetingList==='function')renderMeetingList(); }
 async function info() {
   const d=await api('/api/info');
   $('capture-source').options[1].disabled=!d.system_audio_available;
   if(!captureReady){
-    $('meeting-language').value=d.language?.startsWith('zh')?'zh':'en';
+    $('meeting-language').value=d.language||'zh';
     const defaults=d.asr_defaults||{};
     $('asr-backend').options[0].textContent='Whisper '+(defaults.whisper_model==='turbo'?'Turbo':defaults.whisper_model||'Turbo')+' · 分块';
     if(defaults.backend&&!Object.hasOwn(asrNames,defaults.backend)){
       $('asr-backend').add(new Option('沿用已配置后端 · '+defaults.backend,''));
       $('asr-backend').value='';
-    }else $('asr-backend').value=defaults.backend||'faster_whisper';
+    }else $('asr-backend').value=defaults.backend||'qwen3_asr';
     $('whisper-word-times').checked=defaults.word_timestamps!==false;
     $('qwen-language').value=defaults.qwen_language||'inherit';
     $('qwen-chunk').value=defaults.qwen_chunk_seconds||2;
@@ -68,8 +75,9 @@ async function info() {
   if(document.activeElement!==$('summary-interval'))$('summary-interval').value=d.summary_interval_seconds||30;
   $('privacy').textContent=`麦克风：${d.device} · 音频${d.cloud_audio?'允许云端转写':'本地处理'} · 总结${d.cloud_notes?'允许云端模型':'按本地配置处理'} · 保存：${d.output_root}`;
   $('agent').textContent=agentNames[d.agent]||d.agent;
-  $('translate').hidden=d.translation_backend==='none';
-  if(d.summary_credential_ready===false)$('privacy').textContent+=' · Summary setup needed: configure a summary credential first.';
+  const selector=$('speaker-profile'); const previous=selector.value; selector.replaceChildren(new Option('General chemistry & life sciences','general')); for(const p of d.speaker_profiles||[])selector.add(new Option(p.speaker+' · '+p.topic,p.id));selector.value=previous||d.glossary_profile||'general';
+  $('translate').hidden=false;
+  if(d.summary_credential_ready===false)$('privacy').textContent+=' · Summary setup needed: run scripts/configure-summary.cmd once (hidden key input).';
   if(!sid && !selectionChosen && d.active) selectSession(d.active,true);
   const list=$('history'); list.replaceChildren(new Option('选择历史会议',''));
   historySessions=new Map(d.sessions.map(s=>[s.session_id,s]));
@@ -116,8 +124,7 @@ function renderNotes(d) {
           link.textContent=source?clock(source.start_ms)+'–'+clock(source.end_ms):'Source unavailable';
           link.disabled=!source;link.title=source?.text||id;
           link.onclick=()=>{
-            setMeetingTab(false);if(typeof setFollowLatest==='function')setFollowLatest(false);else $('autoscroll').checked=false;if(typeof applyTranscriptFilters==='function'){$('transcript-search').value='';applyTranscriptFilters();}
-            if($('raw-view').checked){$('raw-view').checked=false;lastTranscript='';renderSegments(d);if(typeof renderMeetingTimeline==='function')renderMeetingTimeline(d);}
+            setMeetingTab(false);if(typeof setFollowLatest==='function')setFollowLatest(false);else $('autoscroll').checked=false;if(typeof applyTranscriptFilters==='function'){$('transcript-search').value='';$('transcript-speaker').value='';applyTranscriptFilters();}
             const target=document.querySelector('[data-source-ids~="'+CSS.escape(id)+'"]');
             if(target){target.scrollIntoView({behavior:'smooth',block:'center'});target.classList.add('active');setTimeout(()=>target.classList.remove('active'),2000);}
           };
@@ -133,6 +140,18 @@ function renderNotes(d) {
   box.replaceChildren(...nodes);box.scrollTop=$('autoscroll').checked?0:position;
 }
 
+function queueAutomaticTranslation(d){
+  const id=d.session_id,target=d.meeting_defaults?.defaultTranslationTarget||window.ScientificWorkbench?.transcriptLanguages(d).target;
+  if(d.meeting_defaults?.defaultEnableTranslation===false)return;
+  if(!id||!d.text_translation_available||!d.segments?.length||translationOptOut.has(id)||!['starting','recording','draining','closed'].includes(d.state))return;
+  if(d.translation?.enabled&&target&&d.translation.target_language!==target){
+    const key=id+':'+target;if(translationAttempts.has(key))return;translationAttempts.add(key);
+    api('/api/translation',{session_id:id,enabled:true,target_language:target,prefer_text:true,automatic:true}).catch(failure=>{if(sid===id)error('自动翻译暂时不可用：'+failure.message);}).finally(()=>{if(sid===id)setTimeout(refresh,0);});return;
+  }
+  if(d.translation?.enabled||translationAttempts.has(id))return;
+  translationAttempts.add(id);
+  api('/api/translation',{session_id:id,enabled:true,target_language:target,prefer_text:true,automatic:true}).catch(failure=>{if(sid===id)error('自动翻译暂时不可用：'+failure.message);}).finally(()=>{if(sid===id)setTimeout(refresh,0);});
+}
 async function refresh() {
   if(refreshing||busy)return;refreshing=true;
   try {
@@ -148,6 +167,11 @@ async function refresh() {
     const d=await api('/api/snapshot?session_id='+encodeURIComponent(sid));
     if(d.session_id!==sid)return;
 
+    const langControl=$('meeting-language');
+    if(langControl.dataset.session!==sid){
+      langControl.dataset.session=sid;
+      langControl.value=d.meeting_defaults?.defaultTranscriptLanguage||d.language||'zh';
+    }
     const recordedActive=['starting','recording','draining'].includes(d.state);
     const active=recordedActive&&d.recorder_alive;
     let state=recordedActive&&!d.recorder_alive?'进程已退出':stateNames[d.state]||d.state;
@@ -156,13 +180,16 @@ async function refresh() {
     if($('state').textContent!==state)$('state').textContent=state;
     $('capture-source').disabled=busy||active;$('meeting-language').disabled=busy||active;renderAsr(d);
     const clocks=d.live.clocks||{}; $('clock').textContent=clock(clocks.capture_ms||Math.max(0,...d.segments.map(s=>s.end_ms)))+' / '+Math.max(0,Math.round(((clocks.capture_ms||0)-(clocks.asr_ms||0))/1000))+' 秒';
+    $('glossary-status').textContent='General chemistry & life-sciences vocabulary · no speaker setup required';
+    $('apply-profile').disabled=busy||!active;
     $('counts').textContent=`${d.segments.length} / ${d.notes.length}`;
     $('agent').textContent=agentNames[d.agent]||d.agent;
     const tr=d.translation||{};
     const trLabel={none:'未配置后端',whisper_translate:'Whisper 离线译英',openai_compatible:'模型翻译',cli:'Agent 翻译'}[tr.backend]||tr.backend||'—';
     $('translation').textContent=tr.enabled?`开 · ${trLabel} → ${tr.target_language||''}`:`关 · ${trLabel}`;
     translationOn=!!tr.enabled;
-    $('translate').textContent=(tr.enabled?'🌐 关闭翻译':'🌐 实时翻译');
+    queueAutomaticTranslation(d);
+    $('translate').textContent=tr.enabled?'关闭自动翻译':'自动翻译';
     $('translate').disabled=busy||!sid||(!recordedActive&&d.state!=='closed');
     $('start').disabled=busy||active;
     for(const id of ['stop','turn','talk'])$(id).disabled=busy||!active||d.state==='draining';
@@ -195,7 +222,7 @@ async function refresh() {
     error(warnings.join('\n'));
     $('output').textContent='会议：'+sid+' · 文件：'+d.output_dir;
     updateMeetingMetadata(d);
-    updateTimeline(d);if(typeof updateReviewState==='function')updateReviewState(d);renderSegments(d);if(typeof renderMeetingTimeline==='function')renderMeetingTimeline(d);renderNotes(d);if(typeof showMeetingAssistant==='function')showMeetingAssistant(d);if(typeof showNotebook==='function')showNotebook(d);
+    updateTimeline(d);if(typeof updateReviewState==='function')updateReviewState(d);renderSegments(d);renderNotes(d);if(typeof showMeetingAssistant==='function')showMeetingAssistant(d);if(typeof showNotebook==='function')showNotebook(d);
     $('connection').textContent='已连接 · 已接收 '+(d.live.audio?.source_blocks||0)+' 个音频块 · 最近更新 '+new Date().toLocaleTimeString();
   } catch(e){error(e.message);$('connection').textContent='连接中断，将自动重试';}
   finally{refreshing=false;}
@@ -206,6 +233,8 @@ async function action(route,payload) {
   try {const d=await api(route,payload);if(d.session_id&&d.session_id!==sid)selectSession(d.session_id);await info();}
   catch(e){failure=e.message;}finally{busy=false;$('start').disabled=false;await refresh();if(failure)error(failure);}
 }
+$('history-toggle').onclick=()=>setHistoryOpen(!document.body.classList.contains('history-open'),true);
+document.addEventListener('keydown',event=>{if(event.key==='Escape'&&document.body.classList.contains('history-open')){setHistoryOpen(false);$('history-toggle').focus();}});
 $('capture-source').onchange=()=>{$('capture-hint').hidden=$('capture-source').value!=='system';};
 $('asr-backend').onchange=()=>renderAsr(liveAsr);
 $('switch-asr').onclick=()=>action('/api/asr/switch',{session_id:sid,backend:$('asr-backend').value});
@@ -214,7 +243,7 @@ $('start').onclick=()=>{
   const planned=Boolean(sid)&&historySessions.get(sid)?.state==='planned';
   const reportTitle=$('title').value.trim();
   if(!$('qwen-settings').hidden&&!$('qwen-chunk').reportValidity())return;
-  const payload={consent:true,source:$('capture-source').value,
+  const payload={consent:true,profile_id:$('speaker-profile').value,source:$('capture-source').value,
     asr_backend:$('asr-backend').value||undefined,word_timestamps:$('whisper-word-times').checked,
     qwen_language:$('qwen-language').value,qwen_chunk_seconds:$('qwen-chunk').validity.valid?$('qwen-chunk').valueAsNumber:undefined,
     language:$('meeting-language').value,dsh_auto_summary:document.body.classList.contains('is-embedded')};
@@ -227,11 +256,15 @@ $('start').onclick=()=>{
   }
   action('/api/start',payload);
 };
-$('raw-view').onchange=()=>{lastTranscript='';refresh();};
+$('apply-profile').onclick=()=>{if(sid)action('/api/profile',{session_id:sid,profile_id:$('speaker-profile').value});};
 $('stop').onclick=()=>action('/api/stop',{session_id:sid});
 $('turn').onclick=()=>action('/api/boundary',{session_id:sid,kind:'turn'});
 $('talk').onclick=()=>action('/api/boundary',{session_id:sid,kind:'talk'});
-$('translate').onclick=()=>action('/api/translation',{session_id:sid,enabled:!translationOn});
+$('translate').onclick=()=>{
+  if(translationOn)translationOptOut.add(sid);else{translationOptOut.delete(sid);translationAttempts.delete(sid);}
+  try{localStorage.setItem('meeting-translation-off',JSON.stringify([...translationOptOut]));}catch{}
+  action('/api/translation',{session_id:sid,enabled:!translationOn,prefer_text:true});
+};
 $('history').onchange=()=>{selectSession($('history').value);updateDeleteButton();refresh();};
 $('delete-history').onclick=()=>{
   const selected=historySessions.get($('history').value);if(!selected)return;

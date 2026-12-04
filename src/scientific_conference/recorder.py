@@ -112,7 +112,7 @@ class Recorder:
         if self._glossary_profile and self._glossary_profile != "general":
             from .glossary import profile
             selected = profile(self._glossary_profile)
-            self.store.set_speaker('glossary_' + selected['id'], selected['speaker'], 'manual')
+            self.store.set_speaker('smart_' + selected['id'], selected['speaker'], 'manual')
         self._diarizer = None
         self._transcriber: StreamingTranscriber | QwenTranscriber | None = None
         self._frames_read = 0
@@ -453,7 +453,7 @@ class Recorder:
     # ------------------------------------------------------------------
     def _place_segment(self, seg: StableSegment) -> None:
         if self._glossary_profile and self._glossary_profile != 'general':
-            seg.speaker_id = 'glossary_' + self._glossary_profile
+            seg.speaker_id = 'smart_' + self._glossary_profile
         placement = self._segmenter.add_segment(
             start_ms=seg.start_ms,
             end_ms=seg.end_ms,
@@ -729,7 +729,7 @@ class Recorder:
             if hasattr(self._backend, "initial_prompt"):
                 self._backend.initial_prompt = prompt(selected['id'])
             if selected['id'] != 'general':
-                self.store.set_speaker('glossary_' + selected['id'], selected['speaker'], 'manual')
+                self.store.set_speaker('smart_' + selected['id'], selected['speaker'], 'manual')
             self.store.resolve_control(control_id, 'applied', {'profile_id':selected['id'], 'effective_ms':now})
 
     def set_speaker(self, speaker_id: str, display_name: str | None, source: str = "manual") -> list[str]:

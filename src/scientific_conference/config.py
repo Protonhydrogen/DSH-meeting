@@ -42,7 +42,7 @@ def default_install_root() -> Path:
 
 
 def project_root() -> Path:
-    """Root of this source checkout."""
+    """Root of this source checkout (``.../realtime meeting notes``)."""
     return Path(__file__).resolve().parents[2]
 
 
@@ -258,6 +258,7 @@ class DiarizationConfig:
     post_python: str = ""
     post_model: str = ""
     #: ``none``  -> every segment is labelled ``speaker_unknown`` (honest default)
+    #: ``local_mfcc`` -> experimental offline clustering, verified by the selftest
     #: Azure's ConversationTranscriber is not wired into the windowed pipeline in
     #: this build, so it is deliberately not an accepted value here.
     backend: str = "none"
@@ -526,7 +527,7 @@ _VALID = {
     "asr.device": {"auto", "cpu", "cuda"},
     "asr.compute_type": {"auto", "int8", "int8_float16", "float16", "float32"},
     "vad.backend": {"silero", "energy", "none"},
-    "diarization.backend": {"none"},
+    "diarization.backend": {"none", "local_mfcc"},
     "runner.agent": {"offline_extractive", "cli", "openai_compatible", "external"},
     "translation.backend": {"none", "whisper_translate", "openai_compatible", "cli"},
 }

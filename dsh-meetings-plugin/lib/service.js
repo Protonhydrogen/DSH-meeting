@@ -12,10 +12,11 @@ function health(info) {
     });req.on('error',reject);req.on('timeout',()=>req.destroy(Error('Backend health check timed out')));
   });
 }
-export function runPython(config,command,payload,session) {
+export function runPython(config,command,payload,session,options={}) {
   return new Promise((resolve,reject)=>{
     const args=['-m','scientific_conference.dsh_plugin',command,'--config',config.configPath];
     if(session)args.push('--session',session);
+    if(options.discussion===true)args.push('--discussion');
     const child=spawn(config.python,args,{cwd:config.projectRoot,windowsHide:true,env:{...process.env,PYTHONPATH:join(config.projectRoot,'src'),PYTHONDONTWRITEBYTECODE:'1',PYTHONIOENCODING:'utf-8'},stdio:['pipe','pipe','pipe']});
     let stdout='',stderr='',size=0,done=false;
     const finish=(error,value)=>{if(done)return;done=true;clearTimeout(timer);error?reject(error):resolve(value);};
@@ -29,7 +30,7 @@ export function runPython(config,command,payload,session) {
   });
 }
 export function createBackend(config,dependencies={}) {
-  const run=dependencies.run||((command,payload,session)=>runPython(config,command,payload,session));
+  const run=dependencies.run||((command,payload,session,options)=>runPython(config,command,payload,session,options));
   const probe=dependencies.health||health;let info,pending;
   const validSession=id=>{if(typeof id!=='string'||!(/^[A-Za-z0-9_-]{1,100}$/).test(id))throw Error('Invalid session ID');};
   return {
@@ -41,8 +42,19 @@ export function createBackend(config,dependencies={}) {
         info=next;return info;
       })();try{return await pending;}finally{pending=undefined;}
     },
+    summarySettings:()=>run('summary-settings'),
+    saveSettings:data=>run('save-summary-settings',data),
+    nextFacts:()=>run('fast-next'),
+    finishFacts:(work,result)=>run('fast-result',{id:work.id,...result},work.session_id),
     async context(id,template){validSession(id);return run(template==='discussion'?'discussion-context':'context',undefined,id);},
+    async transcriptChunk(id,payload){validSession(id);if(!payload||Object.keys(payload).some(key=>!['context_id','chunk_id','discussion'].includes(key)))throw Error('Unexpected transcript chunk field');if(!/^[0-9a-f]{64}$/.test(payload.context_id||''))throw Error('Invalid context_id');if(!/^chunk-[0-9]{4}$/.test(payload.chunk_id||''))throw Error('Invalid chunk_id');if(payload.discussion!==undefined&&typeof payload.discussion!=='boolean')throw Error('Invalid discussion flag');const request={context_id:payload.context_id,chunk_id:payload.chunk_id};return run('transcript-chunk',request,id,{discussion:payload.discussion===true});},
     async pendingSummaries(){const result=await run('pending-summaries');return result.sessions;},
     async save(id,payload){validSession(id);return run('save',payload,id);},
+    async saveProfile(id,payload){validSession(id);return run('save-profile',payload,id);},
+    async workspace(id){validSession(id);return run('workspace-state',undefined,id);},
+    async editWorkspace(id,command){validSession(id);return run('workspace-edit',command,id);},
+    async liveContext(id){validSession(id);return run('live-context',undefined,id);},
+    async livePending(){const result=await run('live-pending');return result.sessions;},
+    async saveLive(id,payload){validSession(id);return run('live-save',payload,id);},
   };
 }

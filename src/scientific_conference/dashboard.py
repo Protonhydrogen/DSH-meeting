@@ -17,6 +17,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit, parse_qs
 from urllib.request import Request, build_opener, ProxyHandler
 
+from . import summary_preferences as preferences
 from .asr import RECORDING_BACKENDS, select_recording_backend
 from .asr.base import AsrError
 from .asr.qwen import QWEN_BACKEND, QwenBackend
@@ -95,6 +96,7 @@ def snapshot(cfg, sid):
     try:
         row = store.session()
         from .meeting_metadata import read as report_metadata, meeting_clock
+        from . import speaker_dossier
         metadata=report_metadata(store)
         moment, moment_source = meeting_clock(row, metadata["scheduled_for"])
         live = {}
@@ -107,8 +109,10 @@ def snapshot(cfg, sid):
         current_review_epoch=epoch(store)
         runner_is_alive = runner_alive(store)
         config = json.loads(row["config_json"])
+        defaults = preferences.effective(cfg,store)
         translation = translation_status(cfg, sid)
-        target_lang = (translation.get("target_language") or cfg.translation.target_language or "en").lower()
+        from .web_translation import opposite_language
+        target_lang = ((translation.get("target_language") if translation.get('enabled') else None) or opposite_language(store)).lower()
         # Only the fields the page renders: never ship the whole table.
         translations = {
             segment_id: {
@@ -117,6 +121,7 @@ def snapshot(cfg, sid):
                 "state": item.get("state"),
                 "error": item.get("error"),
                 "backend": item.get("backend"),
+                "error": item.get("error"),
                 "updated_utc": item.get("updated_utc"),
                 "human_confirmed":item.get("human_confirmed",False),
                 "stale_source":item.get("stale_source",False),
@@ -125,7 +130,25 @@ def snapshot(cfg, sid):
             for segment_id, item in store.translation_map(target_lang).items()
         }
         from .reading import reading_blocks
-        segments = store.segments()
+        from . import reading_pages as reading_module
+        from . import meeting_edits, meeting_live, web_assistant
+        workspace = meeting_edits.state(store)
+        workspace['live'] = meeting_live.state(store)
+        if not workspace['live'].get('realtime') and 'academic' not in meeting_live._read(store):
+            workspace['live']['academic']=defaults['defaultMeetingType']=='academic'
+        segments = meeting_edits.project_segments(store, store.segments())
+        closed_now = row['state'] in ('closed', 'failed')
+        cloud_model = bool(config.get('privacy', {}).get('allow_cloud_notes') and web_assistant.model_status(cfg)['available'])
+        # Opened pages request the semantic/repair pass; the worker reads this
+        # queue instead of opening every meeting database on each tick.
+        if cloud_model:
+            try:
+                if reading_module.pending_count(store, segments, closed=closed_now):
+                    reading_module.note(cfg, sid)
+                else:
+                    reading_module.forget(cfg, sid)
+            except Exception:
+                pass
         note_versions = {}
         for item in store.db.query("SELECT mode,IFNULL(target_id,'') AS target,COUNT(*) AS n FROM notes GROUP BY mode,IFNULL(target_id,'')"):
             note_versions[(item['mode'], item['target'])] = item['n']
@@ -134,8 +157,13 @@ def snapshot(cfg, sid):
                 "created_utc": row.get("created_utc"), "started_utc": row.get("started_utc"),
                 "meeting_time": moment, "meeting_time_source": moment_source,
                 "scheduled_for": metadata["scheduled_for"], "location": metadata["location"],
-                "working_tasks": working, "review_epoch":current_review_epoch,
-                "reading_blocks": reading_blocks(segments, closed=row['state'] in ('closed','failed')),
+                "speaker_dossiers": speaker_dossier.summary(store),
+                "speaker_profile": speaker_dossier.read_profile(store),
+                "workspace": workspace, "use_native_analysis":bool(preferences.minutes_route(defaults)), "meeting_defaults": {k:defaults[k] for k in ("defaultTranscriptLanguage","defaultMeetingType","defaultEnableTranslation","defaultTranslationTarget","defaultAsrModel")},
+                "working_tasks": working, "review_epoch":current_review_epoch, "diarization":{"ready": False},
+                "reading_blocks": reading_blocks(segments, closed=closed_now),
+                "reading_pages": {"paragraphs": reading_module.paragraphs(store, segments, translations, target_lang, closed=closed_now),
+                                  **reading_module.public_state(store)},
                 "state": row["state"], "error": row.get("last_error"),
                 "language": config.get("notes", {}).get("language", cfg.notes.language),
                 "asr_backend": (live.get("asr") or {}).get("backend", config.get("asr", {}).get("backend")),
@@ -146,11 +174,13 @@ def snapshot(cfg, sid):
                 "summary_retry": dict(store.db.query_one(
                     "SELECT state,available_at_utc,attempts FROM tasks WHERE state IN ('failed','dead') ORDER BY available_at_utc LIMIT 1") or {}),
                 "summary_interval_ms": int((store.db.query_one("SELECT value FROM meta WHERE key='summary_interval_ms'") or {'value':config.get('segmenter',{}).get('provisional_interval_ms',30000)})['value']),
+                "speakers": store.speakers(),
                 "notes": [{**{k: n.get(k) for k in ("note_id", "mode", "target_id", "source_revision", "content_md", "content_json", "agent", "updated_utc")},
                            "stale_review":json.loads(n.get("content_json") or "{}").get("_review_epoch",0)!=current_review_epoch,
                            "version_count": note_versions.get((n['mode'], n.get('target_id') or ''), 1)} for n in notes],
                 "agent": config.get("runner", {}).get("agent", "unknown"),
                 "translation": translation,
+                "text_translation_available": cloud_model,
                 "translations": translations,
                 "translation_target": target_lang,
                 "output_dir": str(store.paths.root)}
@@ -231,15 +261,35 @@ class Dashboard(ThreadingHTTPServer):
         self.frame_ancestors = frame_ancestors(cfg)
         super().__init__(("127.0.0.1", 0), Handler)
         self.origin = f"http://127.0.0.1:{self.server_port}"
+        from .web_assistant import Worker
+        self.web_worker = Worker(cfg).start()
 
-    def start_recording(self, title="", consent=False, presenter="", report_title=None, session_id="",
+    def server_close(self):
+        worker = getattr(self, 'web_worker', None)
+        if worker is not None:
+            worker.close()
+        super().server_close()
+
+    def start_recording(self, title="", consent=False, profile_id=None, presenter="", report_title=None, session_id="",
                         source="microphone", language=None, dsh_auto_summary=False,
                         asr_backend=None, qwen_language=None, qwen_chunk_seconds=None,
                         word_timestamps=None):
         from .meeting_metadata import validate,save as save_metadata
         if source not in ("microphone", "system"):
             raise ValueError("Invalid recording source")
-        if language not in (None, "zh", "en"):
+        defaults = preferences.read(self.cfg)
+        if session_id:
+            planned=checked_store(self.cfg,session_id)
+            try:
+                defaults.update(preferences.overrides(planned))
+            finally:
+                planned.db.close()
+        explicit_language = language
+        if language is None and preferences.path(self.cfg).exists():
+            language=defaults['defaultTranscriptLanguage']
+        if asr_backend is None and defaults['defaultAsrModel']!=self.cfg.asr.backend:
+            asr_backend=defaults['defaultAsrModel']
+        if language not in (None, "auto","zh-en","zh", "en"):
             raise ValueError("Choose Chinese or English for this meeting")
         metadata=validate(presenter,report_title if report_title is not None else title) if report_title is not None or presenter else None
         target = str(session_id or "").strip()
@@ -260,7 +310,12 @@ class Dashboard(ThreadingHTTPServer):
                     raise ValueError("无效的 Whisper 词级时间戳设置")
                 recording_cfg.asr.word_timestamps = word_timestamps
             recording_cfg.segmenter.provisional_interval_ms=summary_interval(self.cfg)*1000
-            if language:
+            if language in ('auto','zh-en'):
+                recording_cfg.asr.language_hints=[] if language=='auto' else ['zh','en']
+                if recording_cfg.asr.backend=='azure':
+                    raise ValueError('当前 Azure 转录配置需要选择中文或英文')
+                recording_cfg.asr.qwen.language='auto'
+            elif language:
                 recording_cfg.asr.language_hints = [language]
                 recording_cfg.asr.azure.language = {"zh": "zh-CN", "en": "en-US"}[language]
                 recording_cfg.notes.language = language
@@ -271,6 +326,9 @@ class Dashboard(ThreadingHTTPServer):
                         raise ValueError("只有筹备中的会议可以从头开始录音")
                 finally:
                     target_store.db.close()
+            if profile_id is not None:
+                from .glossary import profile
+                recording_cfg.asr.glossary_profile = profile(profile_id)['id']
             # Repeated clicks/calls reattach; also discover sessions after a dashboard restart.
             candidates = ([self.active] if self.active else [])
             candidates += [p.parent.name for p in self.cfg.output_root.glob("*/session.sqlite3")]
@@ -285,7 +343,7 @@ class Dashboard(ThreadingHTTPServer):
                         existing_asr = existing_config.get("asr", {})
                         requested_asr = to_plain(recording_cfg.asr)
                         previous_source = (store.db.query_one("SELECT value FROM meta WHERE key='capture_source'") or {"value": "microphone"})["value"]
-                        if source != previous_source or (language and existing_config.get("notes", {}).get("language") != language) or any(existing_asr.get(key) != requested_asr.get(key) for key in
+                        if source != previous_source or (language in ("zh","en") and existing_config.get("notes", {}).get("language") != language) or any(existing_asr.get(key) != requested_asr.get(key) for key in
                                ("backend", "model", "language_hints", "initial_prompt", "glossary_profile", "word_timestamps")) or (
                                    recording_cfg.asr.backend == QWEN_BACKEND and existing_asr.get("qwen") != requested_asr.get("qwen")):
                             raise ValueError("Active recording uses different ASR settings or audio source. Stop it before starting another recording.")
@@ -296,7 +354,8 @@ class Dashboard(ThreadingHTTPServer):
                              existing_runner.get("openai", {}) != requested_runner.get("openai", {}))):
                             raise ValueError("已有会议正在使用另一套总结配置，请先停止该会议，再开始新的模型总结会议。")
                         self.active = sid
-                        self.start_translation(sid)
+                        if defaults['defaultEnableTranslation']:
+                            self.start_translation(sid)
                         return {"ok": True, "session_id": sid, "reused": True, "state": row["state"]}
                 finally:
                     store.db.close()
@@ -322,6 +381,12 @@ class Dashboard(ThreadingHTTPServer):
                 **options,
             )
             self.active = info["session_id"]
+            if explicit_language:
+                store=checked_store(self.cfg,self.active)
+                try:
+                    preferences.update_overrides(store,{'defaultTranscriptLanguage':language})
+                finally:
+                    store.db.close()
             try:
                 if metadata:
                     store=checked_store(self.cfg,self.active)
@@ -332,7 +397,12 @@ class Dashboard(ThreadingHTTPServer):
             except Exception:
                 stop_session(self.cfg, self.active, wait=False)
                 raise
-            translated = self.start_translation(self.active)
+            if defaults['defaultEnableTranslation'] and preferences.path(self.cfg).exists():
+                translated=self.set_translation(self.active,enabled=True,target_language=defaults['defaultTranslationTarget'],prefer_text=True).get('pid')
+            elif not preferences.path(self.cfg).exists():
+                translated=self.start_translation(self.active)
+            else:
+                translated=None
             if translated:
                 info["translation_pid"] = translated
             return {"ok": True, **info}
@@ -351,9 +421,23 @@ class Dashboard(ThreadingHTTPServer):
         except Exception:
             return None
 
-    def set_translation(self, sid, *, enabled: bool, target_language: str = ""):
+    def set_translation(self, sid, *, enabled: bool, target_language: str = "", prefer_text: bool = False):
         """Turn realtime translation on/off from the panel."""
         backend = (self.cfg.translation.backend or "none").lower()
+        from . import web_translation, web_assistant
+        from .translation import read_translation_state
+        store = checked_store(self.cfg, sid)
+        try:
+            current = read_translation_state(self.cfg, sid)
+            target = target_language or web_translation.opposite_language(store)
+            use_web = (prefer_text or current.backend == web_translation.BACKEND or
+                backend == 'none' or (backend == 'whisper_translate' and target == 'zh'))
+            if use_web and (current.backend == web_translation.BACKEND or web_assistant.model_status(self.cfg)['available']):
+                result = web_translation.configure(self.cfg, store, enabled, target)
+                self.web_worker.wake()
+                return {'ok':True, **result}
+        finally:
+            store.db.close()
         if enabled and backend == "none":
             raise ValueError(
                 "未配置翻译后端。请在 config 里设置 translation.backend"
@@ -396,17 +480,30 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         route = urlsplit(self.path)
-        if route.path in ("/", "/app.js", "/notebook.js", "/assistant.js", "/workbench.js", "/workbench.css", "/review.js", "/embed.js", "/timeline.js", "/markdown.js", "/workspace.js", "/meeting-template.js"):
+        if route.path in ("/", "/app.js", "/notebook.js", "/assistant.js", "/workbench.js", "/workbench.css", "/review.js", "/embed.js", "/timeline.js", "/markdown.js", "/workspace.js", "/meeting-template.js", "/web-chat.js", "/web-chat.css"):
             if self.headers.get("Host") != urlsplit(self.server.origin).netloc:
                 return self.respond(403, {"error": "Invalid host"})
             name = "dashboard.html" if route.path == "/" else ("assistant.js" if route.path=="/assistant.js" else ("notebook.js" if route.path=="/notebook.js" else "dashboard.js"))
-            if route.path in ("/workbench.js", "/workbench.css", "/review.js", "/embed.js", "/timeline.js", "/markdown.js", "/workspace.js", "/meeting-template.js"):
+            if route.path in ("/workbench.js", "/workbench.css", "/review.js", "/embed.js", "/timeline.js", "/markdown.js", "/workspace.js", "/meeting-template.js", "/web-chat.js", "/web-chat.css"):
                 name = route.path[1:]
             mime = "text/html; charset=utf-8" if route.path == "/" else ("text/css; charset=utf-8" if route.path.endswith(".css") else "text/javascript; charset=utf-8")
             return self.respond(200, Path(__file__).with_name(name).read_bytes(), mime)
         if not self.authorized():
             return self.respond(403, {"error": "请使用 Agent 返回的完整面板链接"})
         try:
+            if route.path == '/api/summary-preferences':
+                from .summary_preferences import read
+                return self.respond(200,read(self.server.cfg))
+            if route.path == '/api/web-chat':
+                from . import web_assistant
+                query = parse_qs(route.query)
+                store = checked_store(self.server.cfg, query.get('session_id', [''])[0])
+                try:
+                    status = web_assistant.model_status(self.server.cfg)
+                    return self.respond(200, {'ok':True, 'chat':web_assistant.state(store),
+                        **status, 'model':self.server.cfg.runner.openai.model})
+                finally:
+                    store.db.close()
             if route.path == "/api/info":
                 with self.server.lock:
                     sessions = []
@@ -416,10 +513,12 @@ class Handler(BaseHTTPRequestHandler):
                             row = store.session()
                             item = {k: row.get(k) for k in ("session_id", "title", "state", "created_utc", "started_utc")}
                             from .meeting_metadata import read as report_metadata, meeting_clock
+                            from . import speaker_dossier
                             item.update(report_metadata(store))
                             moment, source = meeting_clock(row, item.get("scheduled_for", ""))
                             item["meeting_time"] = moment
                             item["meeting_time_source"] = source
+                            item["speaker_count"] = len(speaker_dossier.summary(store))
                             if row["state"] in ("starting", "recording", "draining") and not process_alive(row.get("pid")):
                                 item["state"] = "interrupted"
                             sessions.append(item)
@@ -427,6 +526,8 @@ class Handler(BaseHTTPRequestHandler):
                             store.db.close()
                     sessions.sort(key=_meeting_sort_key, reverse=True)
                 cfg = self.server.cfg
+                defaults=preferences.read(cfg)
+                from .glossary import catalog
                 credential_ready = True
                 if cfg.runner.agent == 'openai_compatible' and cfg.runner.openai.require_api_key:
                     from .credentials import credential_path
@@ -435,16 +536,24 @@ class Handler(BaseHTTPRequestHandler):
                 return self.respond(200, {"ok": True, "sessions": sessions, "active": self.server.active,
                     "summary_credential_ready": credential_ready,
                     "summary_interval_seconds": summary_interval(cfg),
-                    "asr_defaults": {"backend": cfg.asr.backend, "whisper_model": cfg.asr.model,
+                    "speaker_profiles": catalog()['speakers'],
+                    "glossary_profile": cfg.asr.glossary_profile,
+                    "asr_defaults": {"backend": defaults["defaultAsrModel"], "whisper_model": cfg.asr.model,
                                      "word_timestamps": cfg.asr.word_timestamps,
                                      "qwen_language": cfg.asr.qwen.language,
                                      "qwen_chunk_seconds": cfg.asr.qwen.chunk_seconds},
                     "agent": cfg.runner.agent, "device": str(cfg.audio.device_id),
-                    "language": cfg.notes.language, "system_audio_available": sys.platform == "win32",
+                    "language": defaults["defaultTranscriptLanguage"], "system_audio_available": sys.platform == "win32",
                     "cloud_audio": cfg.privacy.upload_audio, "cloud_notes": cfg.privacy.allow_cloud_notes,
                     "translation_backend": cfg.translation.backend,
                     "translation_target": cfg.translation.target_language,
                     "output_root": str(cfg.output_root)})
+            if route.path == '/api/audio/waveform':
+                from .playback import audio_waveform
+                query=parse_qs(route.query)
+                store=checked_store(self.server.cfg,query.get('session_id',[''])[0])
+                try:return self.respond(200,{'ok':True,'session_id':store.session_id,**audio_waveform(store)})
+                finally:store.db.close()
             if route.path == '/api/audio':
                 from .playback import audio_clip
                 query=parse_qs(route.query)
@@ -470,6 +579,17 @@ class Handler(BaseHTTPRequestHandler):
                 with self.server.lock:
                     result = snapshot(self.server.cfg, sid)
                 return self.respond(200, result)
+            if route.path == "/api/speakers/dossier":
+                from . import meeting_metadata, speaker_dossier
+                sid = parse_qs(route.query).get("session_id", [""])[0]
+                with self.server.lock:
+                    store = checked_store(self.server.cfg, sid)
+                    try:
+                        return self.respond(200, {"ok": True, "session_id": sid,
+                                                  "speakers": speaker_dossier.read(store),
+                                                  **meeting_metadata.read_schedule(store)})
+                    finally:
+                        store.db.close()
             return self.respond(404, {"error": "Not found"})
         except (ValueError, FileNotFoundError) as exc:
             return self.respond(400, {"error": str(exc)})
@@ -497,19 +617,27 @@ class Handler(BaseHTTPRequestHandler):
             size = int(self.headers.get("Content-Length", "0"))
             route_path = urlsplit(self.path).path
             upload=route_path=='/api/notebook/image'
-            maximum=17*1024*1024 if upload else (1000000 if route_path=='/api/notebook' or route_path.startswith('/api/review/') else 16384)
+            dossier_body=route_path in ('/api/speakers/dossier','/api/speakers/profile','/api/meeting/speaker-profile')
+            maximum=17*1024*1024 if upload else (1000000 if route_path=='/api/notebook' or route_path.startswith('/api/review/') or route_path.startswith('/api/reading/') or dossier_body else 16384)
             if not 0 < size <= maximum:
                 raise ValueError("Invalid body size")
             data = json.loads(self.rfile.read(size))
             route = urlsplit(self.path).path
-            if route.startswith('/api/review/'):
-                from . import review_layers as review
+            if route=='/api/summary-preferences':
+                from .summary_preferences import save
+                return self.respond(200,save(self.server.cfg,data))
+            if route.startswith('/api/review/') or route in ('/api/speakers/new','/api/speakers/merge','/api/speakers/rename','/api/speakers/bulk'):
+                from . import review_layers as review,meeting_speakers as speakers
                 with self.server.lock:
                     store=checked_store(self.server.cfg,data.get('session_id',''))
                     try:
                         if route=='/api/review/read':result=review.details(store,data.get('segment_ids'))
                         elif route=='/api/review/save':result=review.save_batch(store,data.get('edits'))
                         elif route=='/api/review/undo':result=review.undo(store,data.get('segment_id'),data.get('field'),data.get('revision'))
+                        elif route=='/api/speakers/new':result={'speaker_id':speakers.new_speaker(store),'speakers':store.speakers()}
+                        elif route=='/api/speakers/merge':result=speakers.merge(store,data.get('source'),data.get('target'))
+                        elif route=='/api/speakers/rename':result=speakers.rename(store,data.get('speaker_id'),data.get('display_name'),expected_updated_utc=data.get('expected_updated_utc'))
+                        elif route=='/api/speakers/bulk':result=speakers.assign_bulk(store,data.get('speaker_id'),data.get('scope'),from_segment_id=data.get('from_segment_id'))
                         else:return self.respond(404,{'error':'Not found'})
                         if route in ('/api/review/save','/api/review/undo'):
                             changed=data.get('edits',[]) if route.endswith('/save') else [data]
@@ -519,6 +647,69 @@ class Handler(BaseHTTPRequestHandler):
                         return self.respond(200,{'ok':True,**result})
                     except review.ReviewConflict as exc:return self.respond(409,{'error':str(exc)})
                     finally:store.db.close()
+            if route == '/api/reading/save':
+                from . import reading_pages, meeting_edits as edits
+                with self.server.lock:
+                    store = checked_store(self.server.cfg, data.get('session_id', ''))
+                    try:
+                        reading_pages.save(store, data)
+                        translation = translation_status(self.server.cfg, store.session_id)
+                        target = (translation.get('target_language') or '').lower()
+                        from .web_translation import opposite_language
+                        target = target or opposite_language(store)
+                        translations = {key: {'text': value.get('text') or '', 'target_lang': value.get('target_lang')}
+                                        for key, value in store.translation_map(target).items()}
+                        segments = edits.project_segments(store, store.segments())
+                        pages = reading_pages.paragraphs(store, segments, translations, target,
+                                                         closed=store.session()['state'] in ('closed', 'failed'))
+                        self.server.web_worker.wake()
+                        return self.respond(200, {'ok': True, 'session_id': store.session_id,
+                                                  'paragraphs': pages, **reading_pages.public_state(store)})
+                    except reading_pages.ParagraphConflict as exc:
+                        return self.respond(409, {'error': str(exc)})
+                    except ValueError as exc:
+                        return self.respond(400, {'error': str(exc)})
+                    finally:
+                        store.db.close()
+            if route == '/api/web-chat':
+                from . import web_assistant
+                with self.server.lock:
+                    store = checked_store(self.server.cfg, data.get('session_id', ''))
+                    try:
+                        chat = web_assistant.enqueue(store, data.get('request_id'), data.get('prompt'),data.get('kind','question'))
+                        status = web_assistant.model_status(self.server.cfg)
+                    finally:
+                        store.db.close()
+                self.server.web_worker.wake()
+                return self.respond(200, {'ok':True, 'chat':chat, **status,
+                    'model':self.server.cfg.runner.openai.model, 'queued':True})
+            if route in ('/api/workspace/edit', '/api/live/config', '/api/live/edit','/api/live/request'):
+                from . import meeting_edits, meeting_live
+                with self.server.lock:
+                    store = checked_store(self.server.cfg, data.get('session_id', ''))
+                    try:
+                        if route in ('/api/live/edit','/api/live/request'):
+                            from . import realtime_summary
+                            (realtime_summary.edit if route.endswith('/edit') else realtime_summary.enqueue)(store,data)
+                            workspace = meeting_edits.state(store)
+                            workspace['live'] = meeting_live.state(store)
+                        elif route == '/api/live/config':
+                            if 'academic' not in data and 'meetingType' not in data and not meeting_live._read(store).get('manualMode'):
+                                data=dict(data,academic=preferences.effective(self.server.cfg,store)['defaultMeetingType']=='academic')
+                            live = meeting_live.configure(store, data)
+                            self.server.web_worker.wake()
+                            workspace = meeting_edits.state(store)
+                            workspace['live'] = live
+                        else:
+                            command = data.get('command') or {key:data.get(key) for key in
+                                ('operation_id','expected_revision','operations')}
+                            workspace = meeting_edits.apply(store, command, actor='human')
+                            workspace['live'] = meeting_live.state(store)
+                        return self.respond(200, {'ok':True, 'workspace':workspace})
+                    except meeting_edits.WorkspaceConflict as error:
+                        return self.respond(409, {'error':str(error), 'workspace':meeting_edits.state(store)})
+                    finally:
+                        store.db.close()
             if route == '/api/meeting/metadata':
                 from .meeting_metadata import save as save_metadata
                 with self.server.lock:
@@ -558,6 +749,49 @@ class Handler(BaseHTTPRequestHandler):
                 target = external_link(data.get('url'))
                 opened = bool(webbrowser.open(target, new=2))
                 return self.respond(200 if opened else 500, {'ok': opened, 'url': target} if opened else {'error': '系统未能打开浏览器'})
+            if route == '/api/meeting/speaker-profile':
+                from . import speaker_dossier
+                with self.server.lock:
+                    store = checked_store(self.server.cfg, data.get('session_id', ''))
+                    try:
+                        saved = speaker_dossier.save_single_profile(
+                            store,
+                            bio_md=data.get('bio_md', ''),
+                            sources=data.get('sources'),
+                            name=data.get('name'),
+                            status=data.get('status', 'draft'),
+                            generated_by=data.get('generated_by', 'dsh_native'),
+                        )
+                        return self.respond(200, {'ok': True, 'session_id': store.session_id,
+                                                  'speaker': saved,
+                                                  'profile': speaker_dossier.read_profile(store)})
+                    finally:
+                        store.db.close()
+            if route == '/api/speakers/dossier':
+                from . import speaker_dossier
+                with self.server.lock:
+                    store = checked_store(self.server.cfg, data.get('session_id', ''))
+                    try:
+                        saved = speaker_dossier.save(store, data.get('speakers'))
+                        return self.respond(200, {'ok': True, 'session_id': store.session_id, 'speakers': saved})
+                    finally:
+                        store.db.close()
+            if route == '/api/speakers/profile':
+                from . import speaker_dossier
+                with self.server.lock:
+                    store = checked_store(self.server.cfg, data.get('session_id', ''))
+                    try:
+                        saved = speaker_dossier.save_profile(
+                            store,
+                            str(data.get('speaker_id', '')),
+                            data.get('bio_md', ''),
+                            sources=data.get('sources'),
+                            status=data.get('status', 'draft'),
+                            generated_by=data.get('generated_by', 'dsh_native'),
+                        )
+                        return self.respond(200, {'ok': True, 'session_id': store.session_id, 'speaker': saved})
+                    finally:
+                        store.db.close()
             if route == '/api/notebook/export':
                 from .notebook import combined_markdown
                 with self.server.lock:
@@ -598,7 +832,7 @@ class Handler(BaseHTTPRequestHandler):
             if route == "/api/start":
                 return self.respond(200, self.server.start_recording(
                     str(data.get("report_title", data.get("title", "")))[:300], data.get("consent") is True,
-                    presenter=data.get("presenter", ""), report_title=data.get("report_title"),
+                    data.get("profile_id"), presenter=data.get("presenter", ""), report_title=data.get("report_title"),
                     session_id=str(data.get("session_id") or ""), source=data.get("source", "microphone"),
                     language=data.get("language"), dsh_auto_summary=data.get("dsh_auto_summary") is True,
                     asr_backend=data.get("asr_backend"), qwen_language=data.get("qwen_language"),
@@ -660,6 +894,16 @@ class Handler(BaseHTTPRequestHandler):
                     result = {"control_id": store.push_control("asr_switch", {"backend": backend}), "queued": True}
                 finally:
                     store.db.close()
+            elif route == '/api/profile':
+                from .glossary import profile
+                selected = profile(data.get('profile_id','general'))
+                store = checked_store(self.server.cfg, sid)
+                try:
+                    if store.session()['state'] != 'recording' or not process_alive(store.session().get('pid')):
+                        raise ValueError('Speaker switching requires an active recording')
+                    result = {'control_id':store.push_control('profile', {'profile_id':selected['id']}), 'queued':True}
+                finally:
+                    store.db.close()
             elif route == "/api/boundary":
                 result = mark_boundary(self.server.cfg, sid, data.get("kind", "turn"))
             elif route == "/api/translation":
@@ -667,7 +911,17 @@ class Handler(BaseHTTPRequestHandler):
                     sid,
                     enabled=data.get("enabled") is True,
                     target_language=str(data.get("target_language") or "")[:16],
+                    prefer_text=data.get('prefer_text') is True,
                 )
+                if not data.get('automatic'):
+                    store=checked_store(self.server.cfg,sid)
+                    try:
+                        changes={'defaultEnableTranslation':data.get('enabled') is True}
+                        if data.get('target_language') in ('zh','en'):
+                            changes['defaultTranslationTarget']=data['target_language']
+                        preferences.update_overrides(store,changes)
+                    finally:
+                        store.db.close()
             else:
                 return self.respond(404, {"error": "Not found"})
             return self.respond(200, {"ok": True, **result})
@@ -698,7 +952,8 @@ def ensure_dashboard(cfg):
     cfg.audio.chunk_seconds = min(cfg.audio.chunk_seconds, 3)
     cfg.translation.poll_wait_ms = min(cfg.translation.poll_wait_ms, 1000)
     # A new implementation must not silently reuse a daemon with old Python code.
-    fingerprint = Path(__file__).read_bytes() + Path(__file__).with_name("service.py").read_bytes()
+    fingerprint = b''.join(Path(__file__).with_name(name).read_bytes() for name in
+        ('dashboard.py', 'service.py', 'meeting_edits.py', 'meeting_live.py', 'realtime_summary.py', 'summary_preferences.py', 'web_assistant.py', 'web_translation.py', 'reading_pages.py'))
     digest = hashlib.sha256(json.dumps(to_plain(cfg), sort_keys=True).encode() + fingerprint).hexdigest()[:16]
     runtime = cfg.output_root / "_live"
     runtime.mkdir(parents=True, exist_ok=True)
@@ -726,13 +981,14 @@ def ensure_dashboard(cfg):
                 raise PermissionError(
                     "当前 Agent 沙箱可以枚举设备，但不能打开 Windows 麦克风。"
                     "请让 Agent 使用经批准的非沙箱 exec（require_escalated）运行同一 live 命令，"
-                    "或由用户在终端运行 python -m scientific_conference live。无需管理员权限；"
+                    "或由用户双击 scripts/conference-live.cmd。无需管理员权限；"
                     "正常环境下启动一次后，后续沙箱调用可复用该本地服务。")
             config_path = runtime / f"{digest}.yaml"
             _write_config_snapshot(cfg, config_path)
             env = dict(os.environ)
             env["PYTHONPATH"] = str(project_root() / "src") + os.pathsep + env.get("PYTHONPATH", "")
             env["PYTHONDONTWRITEBYTECODE"] = "1"
+            env["PYTHONIOENCODING"] = "utf-8"
             kwargs = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {"start_new_session": True}
             instance = secrets.token_hex(16)
             with (runtime / "dashboard.log").open("a", encoding="utf-8") as log:

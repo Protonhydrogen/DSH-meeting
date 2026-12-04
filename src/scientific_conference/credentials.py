@@ -47,7 +47,7 @@ def load_into_environment(name, env_name):
         return
     p=credential_path(name)
     if not p.exists():
-        raise ValueError('API credential is not configured. Run python -m scientific_conference.credentials first.')
+        raise ValueError('API credential is not configured. Run scripts/configure-summary.cmd once.')
     os.environ[env_name]=crypt(p.read_bytes(),decrypt=True).decode('utf-8')
 
 def main():
@@ -66,7 +66,7 @@ def main():
     try:
         agent=build_agent(cfg)
         skill=load_skill(cfg.skill_path)
-        request=NoteRequest(mode='turn',session_id='credential-check',target_id='check',source_revision=1,transcript=[{'segment_id':'test','text':'The speaker introduced a sample calibration procedure.','start_ms':0,'end_ms':1000}],context={},skill_text=skill.body,skill_version=skill.version,language='en')
+        request=NoteRequest(mode='turn',session_id='credential-check',target_id='check',source_revision=1,transcript=[{'segment_id':'test','text':'The speaker introduced genetic code expansion.','start_ms':0,'end_ms':1000}],context={},skill_text=skill.body,skill_version=skill.version,language='en')
         result,_=agent.generate(request)
         from .notes import validate_note
         if validate_note(result):

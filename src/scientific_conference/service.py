@@ -476,14 +476,25 @@ def translation_status(cfg: Config, session_id: str) -> dict[str, Any]:
         counts = store.translation_counts()
     finally:
         store.db.close()
+    web_status = {}
+    web_alive = False
+    if state.backend == 'web_model':
+        from . import web_translation, web_assistant
+        status_store = open_store(cfg, session_id)
+        try:
+            web_status = web_translation.state(status_store)
+        finally:
+            status_store.db.close()
+        web_alive = web_assistant.worker_alive(cfg)
     return {
+        **web_status,
         "enabled": bool(state.enabled),
         "backend": state.backend or cfg.translation.backend,
         "target_language": state.target_language or cfg.translation.target_language,
         "configured_backend": cfg.translation.backend,
         "configured_target": cfg.translation.target_language,
         "pid": pid,
-        "alive": process_alive(pid),
+        "alive": web_alive if state.backend == 'web_model' else process_alive(pid),
         "counts": counts,
     }
 
@@ -708,7 +719,7 @@ def archive_session(cfg: Config, session_id: str) -> dict[str, Any]:
     if destination.exists():
         destination = trash / f"{session_id}--{stamp}-{time.time_ns()}"
     # Windows refuses to rename a directory while another request, SQLite or
-    # a background file-sync process still has a handle open. Dashboard reads are serialized with
+    # OneDrive still has a handle open. Dashboard reads are serialized with
     # deletion, but a handle that was opened just before the request can take
     # a moment to close, so retry the same atomic move briefly.
     deadline = time.monotonic() + 5
