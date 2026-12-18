@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from .base import ASR_SAMPLE_RATE, AsrBackend, AsrError, AsrSegment, normalise_text
+from .registry import PROVIDERS, policy
 from .mock_backend import MockAsrBackend
 from .streaming import StableSegment, StreamingTranscriber
 
@@ -21,7 +22,7 @@ __all__ = [
 ]
 
 
-RECORDING_BACKENDS = ("faster_whisper", "qwen3_asr")
+RECORDING_BACKENDS = tuple(PROVIDERS)
 
 
 def select_recording_backend(cfg, backend: str):
@@ -33,11 +34,11 @@ def select_recording_backend(cfg, backend: str):
 def build_backend(cfg, *, script: list[dict[str, Any]] | None = None):
     """Instantiate the configured ASR backend."""
     backend = cfg.asr.backend
-    if backend == "qwen3_asr":
-        from .qwen import QwenBackend
-
-        engine = QwenBackend(cfg.asr.qwen, language_hints=cfg.asr.language_hints)
-        engine.prepare()
+    spec = policy(backend)
+    if spec.factory:
+        engine = spec.factory(cfg)
+        if spec.deferred:
+            engine.prepare()
         return engine
     if backend == "mock":
         return MockAsrBackend(script=script)

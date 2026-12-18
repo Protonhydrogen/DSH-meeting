@@ -43,8 +43,8 @@ asr:
     model: Qwen/Qwen3-ASR-0.6B
     port: 8787
     language: inherit             # inherit | auto | zh | en
-    chunk_seconds: 2.0
-    max_utterance_seconds: 20.0
+    chunk_seconds: 1.0
+    max_utterance_seconds: 8.0
     timeout_seconds: 15.0
   # 简体中文初始提示可以显著减少繁体输出，并把领域术语提前"预热"给模型：
   initial_prompt: "以下是简体中文的学术会议发言记录，涉及研究方法、样本量、统计结果与讨论。"

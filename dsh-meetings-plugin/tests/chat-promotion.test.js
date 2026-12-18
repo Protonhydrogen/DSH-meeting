@@ -7,11 +7,11 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { join, resolve } from 'node:path';
-import { createSdkRoot } from './fixtures/canonical-sdk.js';
+import { attachScopedTools, createSdkRoot, writeNativeToolSdk } from './fixtures/canonical-sdk.js';
 
 let implementation;
 try { implementation = await import('../lib/agent.js'); } catch {}
-const appRoot = createSdkRoot();
+const appRoot = writeNativeToolSdk(createSdkRoot());
 const evidence = { source_signatures: { a: '1234567890abcdef' }, source_revision: 1, provisional: false, summary_through_ms: 3000, notebook_revision: 0 };
 const note = '# 这场报告讲什么\n\n' + '企业界的职业发展路径与选择标准。'.repeat(20) + '\n\n## 要点\n\n- 第一条\n- 第二条\n';
 const tick = () => new Promise(r => setTimeout(r, 20));
@@ -32,6 +32,8 @@ function setup(t, options = {}) {
     sessionController: {
       async create(args) {
         if (!agents.has(args.sessionId)) agents.set(args.sessionId, { session: { id: args.sessionId, seq: 0, snapshotEvents: () => snapshot }, status: 'idle', followup() { this.status = 'running'; }, cancel() { this.status = 'idle'; } });
+        const agent = agents.get(args.sessionId);
+        if (!agent.ctx) attachScopedTools(agent);
         return { sessionId: args.sessionId };
       },
       async resolveAgent(id) { return agents.get(id); },
@@ -157,4 +159,31 @@ test('a stale turn id refuses to save a superseded draft', async t => {
   await chatTurn(f, bound.agent_session_id, { turn: 7, user: '这段讲了什么？' });
   await assert.rejects(f.controller.saveChat('meeting-a', 6), /更新/);
   assert.equal(f.saved.length, 0);
+});
+
+test('native intent gate separates a preview from a request to publish',async t=>{
+  for(const save of [false,true]){
+    const user=save?'把讨论结果正式归入本场记录':'只预览会议纪要，别保存';
+    const decisions=[];
+    const f=setup(t,{classifyMinutes:async (request,route,id)=>{decisions.push([request,id]);return save;}});
+    const bound=await f.controller.bind('meeting-a');
+    await chatTurn(f,bound.agent_session_id,{user});
+    assert.deepEqual(decisions,[[user,bound.agent_session_id]]);
+    assert.equal(f.saved.length,Number(save));
+    if(save)assert.equal(f.saved[0][1].expected_note_id,null);
+  }
+});
+
+test('direct minutes keep the document when a host policy update prompts a final acknowledgement', async t=>{
+  const f=setup(t,{classifyMinutes:async()=>true});
+  const id=(await f.controller.bind('meeting-a')).agent_session_id;
+  f.emit(id,'turn/start',{turn:7});
+  f.emit(id,'user/message',{source:{kind:'user'},content:[{type:'text',text:'重新生成正式纪要'}]},2);
+  f.emit(id,'assistant/message',{turn:7,message:{content:[{type:'text',text:note}]}},3);
+  f.emit(id,'user/message',{source:{kind:'user-approval'},content:[{type:'text',text:'approval policy updated'}]},4);
+  f.emit(id,'assistant/message',{turn:7,message:{content:[{type:'text',text:'纪要已完成。'}]}},5);
+  f.emit(id,'turn/end',{turn:7,reason:{kind:'completed'}},6);
+  await tick();
+  assert.equal(f.saved.length,1);
+  assert.equal(f.saved[0][1].markdown,note.trim());
 });

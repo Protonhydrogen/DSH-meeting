@@ -1,9 +1,9 @@
 """Local live-summary preferences shared by the dashboard and DSH."""
 import copy
 import hashlib
+import re
 import json
 import os
-import re
 import uuid
 from urllib.parse import urlsplit
 
@@ -12,7 +12,7 @@ def path(cfg):
 
 TEMPLATE_DEFAULTS = {
     'realtimeSummary': '根据本场转写提取有来源的事实，保留数字、条件与否定词。',
-    'meetingMinutes': '按议题整理讨论、决定与未解决的问题，保留证据来源。',
+    'meetingMinutes': '先根据整场发言的主要目的与实际内容选择模板。以研究问题、方法、实验数据、论文结果和科学讨论为主体用学术；培训演示、项目协调、部署、管理和决策为主体用常规。不要因出现科研术语或高校名称就判断为学术。混合会议按主要目的选一种，另一部分放入专题。手动指定优先。学术卡片突出研究问题、方法与对照、关键数据、证据局限和下一步验证，详录保留实际报告人的工作、文献、未发表提示与待核实项。常规卡片突出场景、方案、限制、决策与执行分工。\n默认生成图文会议纪要，按以下 Markdown 层级输出，正文使用会议指定语言，不写代码围栏。只用本场材料，不虚构发言人、行动、数据或图片。未识别的发言人不猜测身份。\n# 实际会议标题\n发言人：仅列已知身份或稳定的发言标签\n主题摘要：开头直说谁在向谁介绍什么、为什么、怎样做。宣讲示范写产品全名和实际操作顺序。以原始发言为准，不承袭旧稿的分类和措辞。\n## 核心结论\n- 每项写出结论、适用条件和影响，区分建议与决定。\n## 用实际议题命名的章节\n### 具体子主题\n- 每张卡片用二至四条短句提炼关键事实、约束和解决办法；每章按实际内容安排一至三张卡片，可有多个章节。\n## 问答摘要\n| 问题场景 | 核心解答与适用条件 |\n| --- | --- |\n| 按问题归并同类追问 | 保留关键限制，未答或部分回答须标明 |\n## 待办事项\n- [ ] 具体行动、已明确的负责人和期限\n## 详细纪要\n### 一、用实际主题命名\n#### 具体子题\n- **要点** 结合背景、数据、原因、方案和边界展开，避免照抄速览。相关段落下用 ![说明](attachments/实际文件名) 插入本场真实配图，逐张结合画面与发言配图，每张一次。导入时间仅作线索，线上回看前一分钟、线下优先回看前一至五分钟，主题匹配优先，无相关图片就省略。\n### 现场问答详录\n按主题整理提问、答复与追问，保留已知发言人。没有问答或待办时省略对应部分。不要把示例占位文字写入成稿。\n读者版不显示来源编号、时间戳、匿名机器标签、YAML、核查过程或无关板块。标题具体。讲清真实例子和关键步骤，避免保守套话。',
     'speakerSummary': '依据发言证据区分报告人、主持人和提问者，保留身份不确定性。',
     'sourceVerify': '核对可用来源，列明证据及尚未确认的内容。',
 }
@@ -34,9 +34,19 @@ def route(ref):
     return dict(provider=pair[0],model=pair[1])
 
 
+def model_route(prefs, lane):
+    ref=prefs[lane+'Model']
+    if ref=='follow_realtime':
+        ref=prefs['realtimeModel']
+    selected=route(ref)
+    effort=prefs.get(lane+'Effort','default')
+    if selected and effort!='default':
+        selected['reasoningEffort']=effort
+    return selected
+
+
 def minutes_route(prefs):
-    choice=prefs['minutesModel']
-    return route(prefs['realtimeModel'] if choice=='follow_realtime' else choice)
+    return model_route(prefs,'minutes')
 
 
 def read(cfg):
@@ -54,7 +64,7 @@ def read(cfg):
                  defaultMeetingType='academic',defaultTranscriptLanguage=('zh' if cfg.notes.language.startswith('zh') else 'en'),
                  defaultAsrModel=backend,defaultEnableTranslation=cfg.translation.enabled,
                  defaultTranslationTarget='zh' if cfg.translation.target_language.startswith('zh') else 'en',
-                 minutesModel='follow_realtime',allowWebSearchForVerification=False)
+                 minutesModel='follow_realtime',realtimeEffort='default',minutesEffort='default',allowWebSearchForVerification=False)
     default.update(saved)
     default['asrOptions']=[dict(id=k,name=v) for k,v in options.items()]
     default['templateDefaults']=dict(TEMPLATE_DEFAULTS)
@@ -121,6 +131,11 @@ def save(cfg, data):
     if slow=='direct':
         raise ValueError('请选择 DSH 纪要模型或跟随实时模型')
     route(slow)
+    for field in ('realtimeEffort','minutesEffort'):
+        effort=data.get(field,previous[field])
+        if not isinstance(effort,str) or not re.fullmatch(r'[a-zA-Z0-9_-]{1,48}',effort):
+            raise ValueError('无效思考强度')
+        extra[field]=effort
     extra.update(templates=templates,minutesModel=slow)
     template=data.get('template','')
     if not isinstance(template,str) or len(template)>1000:

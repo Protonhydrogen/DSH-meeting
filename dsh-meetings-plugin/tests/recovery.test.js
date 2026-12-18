@@ -2,12 +2,12 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { join, resolve } from 'node:path';
-import { createSdkRoot } from './fixtures/canonical-sdk.js';
+import { attachScopedTools, createSdkRoot, writeNativeToolSdk } from './fixtures/canonical-sdk.js';
 let implementation;
 try { implementation = await import('../lib/agent.js'); } catch {}
 // Native turns read ``@deepseek-ai/dsh-llm`` from the app root; a packaged DSH
 // build is not importable from plain Node, so publish a minimal SDK root.
-const appRoot = createSdkRoot();
+const appRoot = writeNativeToolSdk(createSdkRoot());
 const evidence = { source_signatures: { a: '1234567890abcdef' }, source_revision: 1, provisional: false, summary_through_ms: 3000, notebook_revision: 0 };
 const tempBase = resolve(process.env.DSH_MEETINGS_TEST_TMP || 'output/dsh_meetings_agent_tests');
 mkdirSync(tempBase, { recursive: true });
@@ -31,6 +31,8 @@ function setup(t, options = {}) {
           followup(message) { this.status = 'running'; this.messages.push(message); },
           cancel() { this.cancelled = true; this.status = 'idle'; },
         });
+        const agent = agents.get(args.sessionId);
+        if (!agent.ctx) attachScopedTools(agent);
         return { sessionId: args.sessionId };
       },
       async resolveAgent(id) { return agents.get(id); },
@@ -81,6 +83,21 @@ test('a dropped turn/end still promotes the finished summary from the durable se
   const run = f.controller.status('dropped_summary').run;
   assert.equal(run.state, 'completed');
   assert.equal(run.saved, true);
+});
+
+test('a dropped turn/end still promotes a speaker profile without saving a note', async t => {
+  const f = setup(t);
+  const complete = withDurableLog(f, 'Researcher profile body');
+  const started = await f.controller.start({ session_id: 'dropped_profile', kind: 'profile' });
+  const id = started.agent_session_id;
+  await complete(id);
+  for (let i = 0; i < 80 && ['starting', 'running', 'saving'].includes(f.controller.status('dropped_profile').run.state); i++) await new Promise(r => setTimeout(r, 20));
+  const status = f.controller.status('dropped_profile');
+  assert.equal(status.run.state, 'completed');
+  assert.match(status.analyses.profile.text, /Researcher profile body/);
+  assert.equal(f.saved.length, 0);
+  assert.equal(f.profileSaves.length, 1);
+  assert.match(f.profileSaves[0][1].markdown, /Researcher profile body/);
 });
 
 test('a live run whose owner provably stopped is retired instead of blocking the meeting', async t => {

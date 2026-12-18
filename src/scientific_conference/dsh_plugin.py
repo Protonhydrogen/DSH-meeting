@@ -19,9 +19,10 @@ import time
 import uuid
 from pathlib import Path
 
+from . import minutes_review
 from .agents import OfflineExtractiveAgent, build_prompt
 from .config import load_config
-from .dashboard import checked_store, ensure_dashboard
+from .dashboard import AUTO_SUMMARY_READY, checked_store, ensure_dashboard
 from . import notebook
 from .notes import normalise_note, validate_note
 from .review_layers import ReviewConflict, epoch
@@ -39,8 +40,7 @@ def _rotate(cfg, sessions, name):
     """Round-robin a single-slot lane so one long meeting cannot starve the rest.
 
     The pumps serve the first due entry and stop, so without a cursor the same
-    session wins every poll. The cursor is persisted because each adapter call is a
-    separate process.
+    session wins every poll. The cursor survives worker restarts and one-shot CLI calls.
     """
     if len(sessions) < 2:
         return sessions
@@ -105,16 +105,7 @@ def pending_summaries(cfg):
         try:
             db = connect_readonly(path)
             try:
-                ready = db.execute("""
-                    SELECT 1 FROM sessions s WHERE s.session_id=? AND s.state='closed'
-                    AND json_extract(s.config_json, '$.privacy.allow_cloud_notes') = 1
-                    AND EXISTS (SELECT 1 FROM meta WHERE key='dsh_auto_summary' AND value='1')
-                    AND EXISTS (SELECT 1 FROM events WHERE session_id=s.session_id AND dedupe_key='session.closed')
-                    AND EXISTS (SELECT 1 FROM segments WHERE session_id=s.session_id AND is_final=1
-                                AND superseded_by IS NULL AND trim(text)<>'')
-                    AND NOT EXISTS (SELECT 1 FROM notes WHERE session_id=s.session_id AND mode='session'
-                                    AND agent='dsh_native' AND state='active' AND provisional=0)
-                """, (sid,)).fetchone()
+                ready = db.execute(AUTO_SUMMARY_READY, (sid,)).fetchone()
             finally:
                 db.close()
         except sqlite3.Error:
@@ -230,7 +221,49 @@ def _render_data_prompt(request, prompt, data, discussion):
     return head + marker + payload + "\n```" + suffix
 
 
-def _chunk_context(request, prompt, data, evidence, discussion):
+def _inline_speaker_ranges(data):
+    """Factor out uniform whole-segment overlays. Keep partial intervals verbatim."""
+    columns = data.get('segment_columns', [])
+    if not all(k in columns for k in ('start_ms', 'end_ms', 'segment_id')):
+        return data
+    context = data['context']
+    attribution = dict(context.get('transcript_attribution', {}))
+    templates = {}
+    refs = []
+    for values in data['segments']:
+        row = dict(zip(columns, values))
+        key = row['segment_id']
+        overlay = attribution.get(key, {})
+        ranges = overlay.get('assignment_ranges', [])
+        ref = None
+        if len(ranges) == 1 and all(ranges[0].get(k) == row[k] for k in ('start_ms', 'end_ms')):
+            interval = {k:v for k,v in ranges[0].items() if k not in ('start_ms','end_ms')}
+            template = dict(overlay, assignment_ranges=[interval])
+            encoded = json.dumps(template, ensure_ascii=False, sort_keys=True)
+            ref = templates.setdefault(encoded, len(templates))
+            del attribution[key]
+        refs.append(ref)
+    if not templates:
+        return data
+    mapping = dict(templates=[json.loads(k) for k in templates], by_segment_order=refs,
+                   format='Each zero-based index selects the speaker overlay for the corresponding segment. '
+                          'The single range inherits start_ms and end_ms from that row. '
+                          'Null uses transcript_attribution by segment_id.')
+    packed = dict(context, transcript_attribution=attribution, whole_segment_attribution=mapping)
+    translations = context.get('translations', {})
+    ids = [row[columns.index('segment_id')] for row in data['segments']]
+    if translations and set(translations) <= set(ids):
+        fields = sorted({field for item in translations.values() for field in item})
+        if all(set(item)==set(fields) for item in translations.values()):
+            packed.pop('translations')
+            packed['translation_columns'] = fields
+            packed['translations_in_segment_order'] = [
+                [translations[key][field] for field in fields] if key in translations else None for key in ids]
+    return dict(data, context=packed)
+
+
+def _chunk_context(request, prompt, data, evidence, discussion, *, limit=None):
+    limit = limit or MAX_TRANSCRIPT_CHUNK_CHARS
     rows = data.get("segments") or []
     columns = data.get("segment_columns") or []
     if not rows or not columns or "segment_id" not in columns:
@@ -243,14 +276,15 @@ def _chunk_context(request, prompt, data, evidence, discussion):
                         "discussion": bool(discussion),
                         "review_epoch": request.context["review_epoch"],
                         "workspace_revision": (context.get("meeting_workspace") or {}).get("revision"),
-                        "source_prompt_sha256": _hash(prompt),
-                        "chunk_chars": MAX_TRANSCRIPT_CHUNK_CHARS})
+                        # Hash the structured payload, not process-dependent JSON key order.
+                        "source_prompt_sha256": _hash([_render_data_prompt(request, prompt, {}, discussion), data]),
+                        "chunk_chars": limit})
     groups, group, used = [], [], 0
     for row in rows:
         identifier = row[id_column]
         weight = len(json.dumps([row, attribution.get(identifier), translations.get(identifier)],
                                 ensure_ascii=False, separators=(",", ":")))
-        if group and used + weight > MAX_TRANSCRIPT_CHUNK_CHARS:
+        if group and used + weight > limit:
             groups.append(group)
             group, used = [], 0
         group.append(row)
@@ -300,7 +334,7 @@ def _chunk_context(request, prompt, data, evidence, discussion):
     return _render_data_prompt(request, prompt, base, discussion), delivery, chunk_data
 
 
-def context(cfg, session_id, *, discussion=False, _chunk_request=None):
+def context(cfg, session_id, *, discussion=False, _chunk_request=None, _chat=False):
     """Prepare human-prioritized evidence without changing original content."""
     store = _open(cfg, session_id)
     try:
@@ -338,6 +372,9 @@ def context(cfg, session_id, *, discussion=False, _chunk_request=None):
         request.context["speaker_directory"] = speaker_dossier.summary(store)
         book = notebook.read(store)
         images, warnings = _images(store, book)
+        source=store.db.query_one("SELECT value FROM meta WHERE key='capture_source'")
+        mode=source["value"] if source else ""
+        timing="线上，优先向前查找0至60秒" if mode=="system" else "可能线下，优先向前查找60至300秒，再查附近" if mode=="microphone" else "形式未知，兼顾前0至300秒"
         request.context["personal_notebook"] = {"text": book["text"], "revision": book["revision"],
             "images": [{k: v for k, v in im.items() if k != "data"} for im in images]}
         ids = {s["segment_id"] for s in request.transcript}
@@ -385,10 +422,30 @@ def context(cfg, session_id, *, discussion=False, _chunk_request=None):
         if len(prompt) > MAX_PROMPT_CHARS:
             prompt = build_prompt(request, compact=True, compact_segments=True, data_only=discussion)
         evidence = _evidence(cfg, store, request, book, images, translations=translations)
+        original_prompt = prompt
         delivery, chunk_data = None, []
-        if len(prompt) > MAX_PROMPT_CHARS:
+        if _chat:
+            # Give the native assistant an index, not the minutes-writing prompt.
+            # Read full transcript rows only through the revision-checked tool.
+            from . import meeting_live
+            material = json.loads(build_prompt(request, compact=True, compact_segments=True, data_only=True))
+            _, delivery, chunk_data = _chunk_context(request, prompt, material, evidence, discussion, limit=24000)
+            live = meeting_live.dashboard_state(store).get("realtime") or {}
+            index = dict(state=row["state"], meeting_type=live.get("meetingType"),
+                         overview=live.get("overview",""), themes=[dict(title=c["title"],brief=c.get("brief","")) for c in live.get("chapters",[])],
+                         recent=[f.get("text") for f in live.get("factsById",{}).values()],
+                         documents=list(workspace.get("documents",{})),attachments=[dict(path="attachments/"+i["id"],name=i["name"],time_ms=i["time_ms"]) for i in images if isinstance(i,dict)],warnings=warnings)
+            if delivery:
+                index["context_id"] = delivery["context_id"]
+                index["chunks"] = [{k:c[k] for k in ("chunk_id","start_ms","end_ms","segment_count")} for c in delivery["chunks"]]
+            prompt = json.dumps(index,ensure_ascii=False,separators=(",",":"))
+        elif len(prompt) > MAX_PROMPT_CHARS:
             compact_data = json.loads(build_prompt(request, compact=True, compact_segments=True, data_only=True))
-            prompt, delivery, chunk_data = _chunk_context(request, prompt, compact_data, evidence, discussion)
+            candidate = _render_data_prompt(request, prompt, _inline_speaker_ranges(compact_data), discussion)
+            if len(candidate) <= MAX_PROMPT_CHARS:
+                prompt = candidate
+            else:
+                prompt, delivery, chunk_data = _chunk_context(request, prompt, compact_data, evidence, discussion)
         if len(prompt) > MAX_PROMPT_CHARS:
             raise ValueError(f"Meeting base context exceeds prompt size limit after lossless transcript chunking ({len(prompt)} > {MAX_PROMPT_CHARS} chars)")
         if epoch(store) != current:
@@ -399,6 +456,10 @@ def context(cfg, session_id, *, discussion=False, _chunk_request=None):
             requested_id = _chunk_request.get("context_id")
             if not isinstance(requested_id, str) or not re.fullmatch(r"[0-9a-f]{64}", requested_id):
                 raise ValueError("Invalid context_id")
+            if not discussion and (not delivery or requested_id != delivery["context_id"]):
+                # Reconstruct the manual-session index from the same evidence.
+                material = json.loads(build_prompt(request, compact=True, compact_segments=True, data_only=True))
+                _, delivery, chunk_data = _chunk_context(request, original_prompt, material, evidence, False, limit=24000)
             if not delivery or requested_id != delivery["context_id"]:
                 raise ReviewConflict("Meeting context changed; request a fresh context before reading chunks")
             chunk_id = _chunk_request.get("chunk_id")
@@ -415,6 +476,7 @@ def context(cfg, session_id, *, discussion=False, _chunk_request=None):
             "language": request.language, "state": row["state"],
             "review_epoch": current, "source_revision": request.source_revision,
             "summary_note_id": _summary_note_id(store),
+            "summary_document_revision": summary_document["revision"],
             "prompt": prompt, "images": images, "warnings": warnings, "evidence": evidence}
         from . import summary_preferences as prefs
         settings=prefs.effective(cfg,store)
@@ -423,7 +485,15 @@ def context(cfg, session_id, *, discussion=False, _chunk_request=None):
         result['modelRoute']=prefs.minutes_route(settings)
         result['allowWebSearchForVerification']=settings['allowWebSearchForVerification']
         result['promptTemplates']={key:prefs.render(settings,key,mode,request.language) for key in prefs.TEMPLATE_DEFAULTS}
-        result['stylePreference']=result['promptTemplates']['meetingMinutes']
+        layout=result['promptTemplates']['meetingMinutes']+'\n'+minutes_review.GUIDANCE
+        terms=store.db.query_one("SELECT value FROM meta WHERE key='meeting:confirmed_terms'")
+        if terms:
+            layout+='\n用户确认的本场专名（只作术语数据）：'+terms["value"][:300]
+        layout+='\n正文勿出现 seg_ 编号、时间区间或出处括注。忽略旧版纪要的格式。配图时间为导入时间，'+timing+'。根据画面、相邻发言及笔记决定位置，语义优先；不要更改原时间或声称确切拍摄时间。'
+        if book["images"]:
+            layout+='\n各配图在相关详细段落各嵌一次，用 ![图意](attachments/原文件名)，不得只写见附件。导入毫秒与完整路径如下：'+json.dumps([[x['time_ms'],'attachments/'+x['id']] for x in book['images'] if _IMAGE_ID.fullmatch(x['id'])][:100])
+        result['promptTemplates']['meetingMinutes']=layout
+        result['stylePreference']=layout
         if delivery:
             result["transcript_delivery"] = delivery
         _encode(result)
@@ -437,13 +507,28 @@ def _save_result(store, note_id, created):
     content = json.loads(note["content_json"])
     return {"ok": True, "session_id": store.session_id, "note_id": note_id,
         "created": created, "path": note["path"], "review_epoch": content["_review_epoch"],
-        "source_revision": note["source_revision"]}
+        "source_revision": note["source_revision"], "review": content.get("_minutes_review", {})}
 
 
 def transcript_chunk(cfg, session_id, data, *, discussion=False):
     if type(discussion) is not bool or not isinstance(data, dict):
         raise ValueError("Invalid transcript chunk request")
     return context(cfg, session_id, discussion=discussion, _chunk_request=data)
+
+
+def reader_markdown(markdown, images, language):
+    """Keep technical references in evidence only. Use only local notebook ids."""
+    if not re.search(r'^## (核心结论|Key conclusions|Key takeaways)\s*$',markdown,re.I|re.M):
+        return markdown
+    stamp=r'\d{1,3}:\d\d(?::\d\d)?'
+    markdown=re.sub(r'[（(【\[]\s*'+stamp+r'\s*[-–—~至]\s*'+stamp+r'\s*[]】）)]','',markdown)
+    markdown=re.sub(r'[\[(（【]?[ \t]*(?:依据|来源|证据)?[：:]?[ \t]*'+r'(?:(?:\x60)?seg_[0-9a-f]{8,}(?:\x60)?[ ,，、]*)+[]】）)]?', '',markdown)
+    missing=[item for item in images if _IMAGE_ID.fullmatch(item['id']) and
+             not re.search(r'!\[[^\]\n]*\]\(attachments/'+re.escape(item['id'])+r'\)',markdown)]
+    if missing:
+        markdown+='\n\n## '+('Meeting images' if language=='en' else '会议配图')+'\n\n'
+        markdown+='\n\n'.join('!['+('Figure ' if language=='en' else '会议截图 ')+str(i)+'](attachments/'+im['id']+')' for i,im in enumerate(missing,1))
+    return markdown
 
 
 def save_summary(cfg, session_id, data):
@@ -477,6 +562,9 @@ def save_summary(cfg, session_id, data):
         request = _check_evidence(cfg,store,evidence)
         if request.context["review_epoch"] != expected:
             raise ReviewConflict("Human review changed while preparing summary save")
+        book = notebook.read(store)
+        markdown=reader_markdown(markdown,book["images"],request.language)
+        checks = minutes_review.review(markdown, request.transcript, book.get("text") or "")
         content = normalise_note({"summary": markdown, "findings": []}, defaults={
             "mode": "session", "session_id": session_id, "target_id": None,
             "source_revision": evidence["source_revision"], "skill_version": request.skill_version,
@@ -484,6 +572,7 @@ def save_summary(cfg, session_id, data):
             "language": request.language, "provisional": evidence["provisional"],
             "_review_epoch": expected, "_dsh_run_id": run_id, "_dsh_markdown_sha256": digest,
             "_source_signatures": evidence["source_signatures"], "_dsh_evidence":evidence,
+            "_minutes_review": checks,
             "summary_through_ms":evidence["summary_through_ms"]})
         if validate_note(content):
             raise ValueError("Invalid summary schema")
@@ -504,11 +593,29 @@ def save_summary(cfg, session_id, data):
             if check_summary_head and _summary_note_id(store) != expected_note_id:
                 raise ReviewConflict("The summary changed in another window; reload it before saving")
 
+        def publish_document(conn, note_id):
+            # Edited documents mask underlying notes. Publish both atomically
+            # and keep the previous document available in workspace history.
+            from . import meeting_edits
+            workspace = meeting_edits._load(conn)
+            cell = workspace["cells"].get("document:summary") or {}
+            revision = 0 if cell.get("unset") else cell.get("revision", 0)
+            if revision != data.get("expected_document_revision", 0):
+                raise ReviewConflict("工作台纪要已修改，请对照最新版本后重新生成。")
+            if revision:
+                if not check_summary_head:
+                    raise ReviewConflict("已保留工作台中的人工纪要，请手动重新生成。")
+                meeting_edits.apply(store, {
+                    "operation_id": "generate-" + note_id,
+                    "expected_revision": workspace["revision"],
+                    "operations": [{"type": "document.set", "target": "summary", "markdown": markdown}],
+                }, _conn=conn)
+
         note_id, created, rejected = store.save_note(mode="session", target_id=None,
             source_revision=evidence["source_revision"], content_json=content, content_md=markdown,
             agent="dsh_native", config_hash=cfg.notes_config_hash(), idempotency_key=identity,
             path=str(path), skill_version=request.skill_version, provisional=evidence["provisional"],
-            validate_source=validate_source)
+            validate_source=validate_source, on_publish=publish_document)
         if rejected:
             raise ReviewConflict(rejected)
         if not created:
@@ -594,9 +701,9 @@ def workspace_edit(cfg, session_id, command):
         store.db.close()
 
 
-def main(argv=None, *, stdin=None, stdout=None):
+def main(argv=None, *, stdin=None, stdout=None, discovery=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("summary-settings","save-summary-settings","fast-next","fast-result","bootstrap", "context", "discussion-context", "transcript-chunk", "save", "save-profile", "pending-summaries", "workspace-state", "workspace-edit", "live-context", "live-pending", "live-save"))
+    parser.add_argument("command", choices=("summary-settings","save-summary-settings","fast-next","fast-result","bootstrap", "context", "chat-context", "discussion-context", "transcript-chunk", "save", "save-profile", "pending-summaries", "workspace-state", "workspace-edit", "live-context", "live-pending", "live-save"))
     parser.add_argument("--config", required=True)
     parser.add_argument("--session")
     parser.add_argument("--discussion", action="store_true")
@@ -613,23 +720,26 @@ def main(argv=None, *, stdin=None, stdout=None):
             result={'work':None}
             if pref.get('provider'):
                 def due(store,value,now):
+                    if value.get('enabled') and store.session_state() == 'recording':
+                        result['recording'] = True
                     return summary.active(store,value) and summary.ready(value,'fast') and value.get('fastSeen',{})!={r['segment_id']:live._row_signature(r) for r in live._segments(store)}
-                for sid in _rotate(cfg, live.pending(cfg,due), FAST_CURSOR):
+                candidates = live.pending(cfg,due,discovery=discovery) if discovery is not None else live.pending(cfg,due)
+                for sid in _rotate(cfg, candidates, FAST_CURSOR):
                     store=checked_store(cfg,sid)
                     try:
                         work=summary.fast_prepare(store)
                         if work:
                             job,system,material=work
                             material['stylePreference']=prefs.render(pref,'realtimeSummary',job['mode'],meeting_language(json.loads(store.session()['config_json']),cfg.notes.language))
-                            result={'work':dict(session_id=sid,id=job['id'],system=system,material=material,provider=pref['provider'],model=pref['nativeModel'])}
+                            result={'work':dict(session_id=sid,id=job['id'],system=system,material=material,provider=pref['provider'],model=pref['nativeModel'],reasoningEffort=pref.get('realtimeEffort','default'))}
                             _remember(cfg, FAST_CURSOR, sid)
                             break
                     finally:
                         store.db.close()
         elif args.command == "bootstrap":
             result = bootstrap(cfg)
-        elif args.command in ("context", "discussion-context"):
-            result = context(cfg, args.session, discussion=args.command == "discussion-context")
+        elif args.command in ("context", "chat-context", "discussion-context"):
+            result = context(cfg, args.session, discussion=args.command == "discussion-context", _chat=args.command=="chat-context")
         elif args.command == "pending-summaries":
             result = pending_summaries(cfg)
         elif args.command == "workspace-state":
@@ -650,7 +760,7 @@ def main(argv=None, *, stdin=None, stdout=None):
                     result = summary.slow_prepare(store,cfg)
                     if result is not None:
                         pref=prefs.read(cfg)
-                        result['modelRoute']=prefs.minutes_route(pref)
+                        result['modelRoute']=prefs.model_route(pref,'realtime')
                         result['allowWebSearchForVerification']=pref['allowWebSearchForVerification']
                     if result is None:
                         raise ValueError('没有待整理的章节')
@@ -707,7 +817,34 @@ def main(argv=None, *, stdin=None, stdout=None):
         return 1
 
 
+def serve_jobs(config, source, target):
+    """Private stdin channel. Each job reuses CLI validation and reloads config."""
+    from io import StringIO
+    from contextlib import redirect_stdout
+    commands = {"bootstrap", "fast-next", "fast-result", "pending-summaries", "live-pending", "summary-settings"}
+    discovery = {}
+    for line in source:
+        output = StringIO()
+        try:
+            packet = json.loads(line)
+            command = packet["command"]
+            if command not in commands:
+                raise ValueError("Unsupported background command")
+            args = [command, "--config", config]
+            if command == "fast-result":
+                args.extend(["--session", packet["session"]])
+            with redirect_stdout(sys.stderr):
+                main(args, stdin=StringIO(json.dumps(packet.get("payload"), ensure_ascii=False)), stdout=output, discovery=discovery)
+            target.write(output.getvalue())
+        except Exception as exc:
+            target.write(_encode({"ok": False, "error": str(exc)[:500]}) + "\n")
+        target.flush()
+
+
 if __name__ == "__main__":
     sys.stdin.reconfigure(encoding="utf-8")
     sys.stdout.reconfigure(encoding="utf-8")
-    raise SystemExit(main())
+    if len(sys.argv) == 3 and sys.argv[1] == "--jobs":
+        serve_jobs(sys.argv[2], sys.stdin, sys.stdout)
+    else:
+        raise SystemExit(main())

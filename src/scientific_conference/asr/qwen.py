@@ -70,7 +70,7 @@ class QwenBackend:
     def push(self, audio):
         self._pending.append(audio)
         self._sample_count += audio.size
-        if self._sample_count < ASR_SAMPLE_RATE / 5:
+        if self._sample_count < ASR_SAMPLE_RATE * min(1.0, self.settings.chunk_seconds):
             return None
         return self._send_pending()
 

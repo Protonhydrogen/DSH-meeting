@@ -7,6 +7,7 @@ sources remain live fallbacks until their particular document is edited.
 from __future__ import annotations
 
 import copy
+from contextlib import nullcontext
 import hashlib
 import json
 import re
@@ -203,7 +204,7 @@ def _validate_graph(graph, allowed_ids):
             raise WorkspaceValidationError('Map source segment does not exist')
 
 
-def apply(store, command, actor='human', *, validate_source=None):
+def apply(store, command, actor='human', *, validate_source=None, _conn=None):
     """Apply one atomic command; identical retries return the current state.
 
     Undo refuses resources modified since the selected change, while disjoint
@@ -226,7 +227,7 @@ def apply(store, command, actor='human', *, validate_source=None):
         fingerprint = hashlib.sha256(_json({'actor': actor, 'operations': operations}).encode()).hexdigest()
     except (ValueError, TypeError) as exc:
         raise WorkspaceValidationError('Command is not valid JSON') from exc
-    with store.db.tx() as conn:
+    with (store.db.tx() if _conn is None else nullcontext(_conn)) as conn:
         data = _load(conn)
         prior = _read(conn, COMMAND_PREFIX + op_id)
         if prior is not None:

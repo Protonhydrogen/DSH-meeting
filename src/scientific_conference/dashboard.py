@@ -9,6 +9,8 @@ import os
 from pathlib import Path
 import re
 import secrets
+import sqlite3
+from contextlib import contextmanager
 import subprocess
 import sys
 import threading
@@ -26,7 +28,7 @@ from .service import (start_session, create_meeting, update_meeting, spawn_runne
                       spawn_translator, stop_translator,
                       translation_status, process_alive, open_store,
                       mark_boundary, stop_session, archive_session, _write_config_snapshot)
-from .store import STATE_PLANNED
+from .store import STATE_PLANNED, Store, StoreError
 
 
 def restricted_windows_process():
@@ -64,6 +66,48 @@ def _meeting_sort_key(item):
         return 0.0
 
 
+def meeting_history(cfg):
+    """Read each history entry independently of dashboard mutations."""
+    from . import meeting_metadata, speaker_dossier
+
+    sessions = []
+    for path in cfg.output_root.glob("*/session.sqlite3"):
+        sid = path.parent.name
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", sid):
+            continue
+        try:
+            store = Store.open(cfg.output_root, sid, read_timeout=0.05)
+            try:
+                row = store.session()
+                metadata = meeting_metadata.read(store)
+                speaker_count = len(speaker_dossier.summary(store))
+            finally:
+                store.db.close()
+        except (sqlite3.Error, StoreError, OSError):
+            # A busy or unavailable database should not hide every other meeting.
+            # The manifest is a local summary and can serve as a fallback here.
+            try:
+                row = json.loads(path.with_name("manifest.json").read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if not isinstance(row, dict) or row.get("session_id") != sid:
+                continue
+            presenter, report_title = meeting_metadata.infer(row.get("title") or "")
+            metadata = {"presenter": presenter, "report_title": report_title,
+                        "original_title": row.get("title", ""), "metadata_inferred": True,
+                        "scheduled_for": "", "location": ""}
+            speaker_count = 0
+        item = {key: row.get(key) for key in ("session_id", "title", "state", "created_utc", "started_utc")}
+        item.update(metadata)
+        item["meeting_time"], item["meeting_time_source"] = meeting_metadata.meeting_clock(
+            row, item["scheduled_for"])
+        item["speaker_count"] = speaker_count
+        if item["state"] in ("starting", "recording", "draining") and not process_alive(row.get("pid")):
+            item["state"] = "interrupted"
+        sessions.append(item)
+    return sorted(sessions, key=_meeting_sort_key, reverse=True)
+
+
 def checked_store(cfg, sid):
     if not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", sid or ""):
         raise ValueError("无效的会话编号")
@@ -89,6 +133,18 @@ def runner_alive(store):
         return alive
     except (OSError, ValueError):
         return False
+
+
+AUTO_SUMMARY_READY = """
+SELECT 1 FROM sessions s WHERE s.session_id=? AND s.state='closed'
+AND json_extract(s.config_json, '$.privacy.allow_cloud_notes') = 1
+AND EXISTS (SELECT 1 FROM meta WHERE key='dsh_auto_summary' AND value='1')
+AND EXISTS (SELECT 1 FROM events WHERE session_id=s.session_id AND dedupe_key='session.closed')
+AND EXISTS (SELECT 1 FROM segments WHERE session_id=s.session_id AND is_final=1
+            AND superseded_by IS NULL AND trim(text)<>'')
+AND NOT EXISTS (SELECT 1 FROM notes WHERE session_id=s.session_id AND mode='session'
+                AND agent='dsh_native' AND state='active' AND provisional=0)
+"""
 
 
 def snapshot(cfg, sid):
@@ -121,7 +177,6 @@ def snapshot(cfg, sid):
                 "state": item.get("state"),
                 "error": item.get("error"),
                 "backend": item.get("backend"),
-                "error": item.get("error"),
                 "updated_utc": item.get("updated_utc"),
                 "human_confirmed":item.get("human_confirmed",False),
                 "stale_source":item.get("stale_source",False),
@@ -133,7 +188,7 @@ def snapshot(cfg, sid):
         from . import reading_pages as reading_module
         from . import meeting_edits, meeting_live, web_assistant
         workspace = meeting_edits.state(store)
-        workspace['live'] = meeting_live.state(store)
+        workspace['live'] = meeting_live.dashboard_state(store)
         if not workspace['live'].get('realtime') and 'academic' not in meeting_live._read(store):
             workspace['live']['academic']=defaults['defaultMeetingType']=='academic'
         segments = meeting_edits.project_segments(store, store.segments())
@@ -168,7 +223,8 @@ def snapshot(cfg, sid):
                 "language": config.get("notes", {}).get("language", cfg.notes.language),
                 "asr_backend": (live.get("asr") or {}).get("backend", config.get("asr", {}).get("backend")),
                 "capture_source": (store.db.query_one("SELECT value FROM meta WHERE key='capture_source'") or {"value": "microphone"})["value"],
-                "auto_summary": bool(store.db.query_one("SELECT 1 FROM meta WHERE key='dsh_auto_summary'")),
+                "auto_summary": bool(store.db.query_one("SELECT 1 FROM meta WHERE key='dsh_auto_summary' AND value='1'")),
+                "auto_summary_ready": row["state"] == "closed" and bool(store.db.query_one(AUTO_SUMMARY_READY, (sid,))),
                 "recorder_alive": process_alive(row.get("pid")), "runner_alive": runner_is_alive,
                 "live": live, "tasks": store.task_counts(), "segments": segments,
                 "summary_retry": dict(store.db.query_one(
@@ -186,6 +242,33 @@ def snapshot(cfg, sid):
                 "output_dir": str(store.paths.root)}
     finally:
         store.db.close()
+
+
+def section_update(snapshot, previous):
+    """Stateless conditional delivery. Legacy callers always get the full snapshot."""
+    keys = ("segments", "translations", "notes", "workspace", "reading_blocks", "reading_pages")
+    prior = previous.split(".")
+    prefix = prior[0].split("-")
+    if len(prefix) == 2:
+        prior[0] = prefix[0]
+    current = []
+    payload = snapshot.copy()
+    for index, key in enumerate(keys):
+        data = json.dumps(snapshot[key], ensure_ascii=False, separators=(",", ":")).encode()
+        digest = hashlib.sha256(data).hexdigest()[:24]
+        current.append(f"{digest}-{len(snapshot[key])}" if key == "segments" else digest)
+        if len(prior) == len(keys) and prior[index] == digest:
+            del payload[key]
+        elif key == "segments" and len(prefix) == 2 and re.fullmatch(r"[0-9]{1,8}", prefix[1]):
+            count = int(prefix[1])
+            # Verify the complete prefix. Human edits and superseded rows force full delivery.
+            if 0 < count < len(snapshot[key]):
+                head = json.dumps(snapshot[key][:count], ensure_ascii=False, separators=(",", ":")).encode()
+                if hashlib.sha256(head).hexdigest()[:24] == prefix[0]:
+                    payload["_append"] = count
+                    payload[key] = snapshot[key][count:]
+    payload["_sections"] = ".".join(current)
+    return payload
 
 
 def summary_interval(cfg):
@@ -251,6 +334,7 @@ def external_link(value) -> str:
 
 class Dashboard(ThreadingHTTPServer):
     daemon_threads = True
+    request_queue_size = 64
 
     def __init__(self, cfg, token=None):
         self.cfg = cfg
@@ -263,6 +347,16 @@ class Dashboard(ThreadingHTTPServer):
         self.origin = f"http://127.0.0.1:{self.server_port}"
         from .web_assistant import Worker
         self.web_worker = Worker(cfg).start()
+
+    @contextmanager
+    def operation(self):
+        # A disconnected page must not leave a pending start queued for minutes.
+        if not self.lock.acquire(timeout=2):
+            raise TimeoutError("会议服务正忙，本次操作没有执行，请稍后重试。")
+        try:
+            yield
+        finally:
+            self.lock.release()
 
     def server_close(self):
         worker = getattr(self, 'web_worker', None)
@@ -293,7 +387,7 @@ class Dashboard(ThreadingHTTPServer):
             raise ValueError("Choose Chinese or English for this meeting")
         metadata=validate(presenter,report_title if report_title is not None else title) if report_title is not None or presenter else None
         target = str(session_id or "").strip()
-        with self.lock:
+        with self.operation():
             recording_cfg = copy.deepcopy(self.cfg)
             if asr_backend is not None:
                 select_recording_backend(recording_cfg, asr_backend)
@@ -319,10 +413,16 @@ class Dashboard(ThreadingHTTPServer):
                 recording_cfg.asr.language_hints = [language]
                 recording_cfg.asr.azure.language = {"zh": "zh-CN", "en": "en-US"}[language]
                 recording_cfg.notes.language = language
+            resuming = False
             if target:
                 target_store = checked_store(self.cfg, target)
                 try:
-                    if target_store.session()["state"] != STATE_PLANNED:
+                    row = target_store.session()
+                    resuming = row["state"] != STATE_PLANNED
+                    snapshot_path = target_store.paths.root / "config.snapshot.yaml"
+                    if resuming and snapshot_path.exists():
+                        recording_cfg = load_config(snapshot_path, env=False)
+                    if row["state"] not in (STATE_PLANNED, "starting", "recording", "draining"):
                         raise ValueError("只有筹备中的会议可以从头开始录音")
                 finally:
                     target_store.db.close()
@@ -333,6 +433,22 @@ class Dashboard(ThreadingHTTPServer):
             candidates = ([self.active] if self.active else [])
             candidates += [p.parent.name for p in self.cfg.output_root.glob("*/session.sqlite3")]
             for sid in dict.fromkeys(candidates):
+                # Look for a live recorder without migrating or opening every old store for writes.
+                if not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", sid):
+                    continue
+                db_path = self.cfg.output_root / sid / "session.sqlite3"
+                if not db_path.is_file():
+                    continue
+                try:
+                    db = sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True, timeout=0.15)
+                    try:
+                        candidate = db.execute("SELECT state,pid FROM sessions WHERE session_id=?", (sid,)).fetchone()
+                    finally:
+                        db.close()
+                except sqlite3.Error as exc:
+                    raise ValueError(f"无法确认会议 {sid} 的录音状态，请稍后重试：{exc}") from exc
+                if not candidate or candidate[0] not in ("starting", "recording", "draining") or not process_alive(candidate[1]):
+                    continue
                 store = checked_store(self.cfg, sid)
                 try:
                     row = store.session()
@@ -368,11 +484,7 @@ class Dashboard(ThreadingHTTPServer):
                 options["source"] = source
             if dsh_auto_summary and recording_cfg.runner.agent == "external":
                 options["dsh_auto_summary"] = True
-            if recording_cfg.asr.backend == QWEN_BACKEND:
-                try:
-                    QwenBackend(recording_cfg.asr.qwen).prepare()
-                except AsrError as exc:
-                    raise ValueError(f"Qwen3-ASR 尚未就绪，请先启动本地推理服务。{exc}") from exc
+            # The recorder owns ASR startup. Never wait for a GPU under the dashboard lock.
             info = start_session(
                 recording_cfg,
                 session_id=target or None,
@@ -381,14 +493,14 @@ class Dashboard(ThreadingHTTPServer):
                 **options,
             )
             self.active = info["session_id"]
-            if explicit_language:
+            if explicit_language and not resuming:
                 store=checked_store(self.cfg,self.active)
                 try:
                     preferences.update_overrides(store,{'defaultTranscriptLanguage':language})
                 finally:
                     store.db.close()
             try:
-                if metadata:
+                if metadata and not resuming:
                     store=checked_store(self.cfg,self.active)
                     try:save_metadata(store,*metadata,display_title=not bool(target))
                     finally:store.db.close()
@@ -397,8 +509,10 @@ class Dashboard(ThreadingHTTPServer):
             except Exception:
                 stop_session(self.cfg, self.active, wait=False)
                 raise
-            if defaults['defaultEnableTranslation'] and preferences.path(self.cfg).exists():
-                translated=self.set_translation(self.active,enabled=True,target_language=defaults['defaultTranslationTarget'],prefer_text=True).get('pid')
+            if resuming and (self.cfg.output_root / target / 'translation.state.json').exists():
+                translated = None
+            elif defaults['defaultEnableTranslation'] and preferences.path(self.cfg).exists():
+                translated=self.set_translation(self.active,enabled=True,target_language=({'zh':'en','en':'zh'}.get(language) or defaults['defaultTranslationTarget']),prefer_text=True).get('pid')
             elif not preferences.path(self.cfg).exists():
                 translated=self.start_translation(self.active)
             else:
@@ -467,8 +581,12 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Referrer-Policy", "no-referrer")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Content-Security-Policy", f"default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self' blob:; media-src 'self' blob:; frame-ancestors {self.server.frame_ancestors}")
-        self.end_headers()
-        self.wfile.write(body)
+        try:
+            self.connection.settimeout(6)
+            self.end_headers()
+            self.wfile.write(body)
+        except (ConnectionError, TimeoutError):
+            self.close_connection = True
 
     def authorized(self):
         if self.headers.get("Host") != urlsplit(self.server.origin).netloc:
@@ -504,28 +622,11 @@ class Handler(BaseHTTPRequestHandler):
                         **status, 'model':self.server.cfg.runner.openai.model})
                 finally:
                     store.db.close()
+            if route.path == "/api/health":
+                return self.respond(200, {"ok":True})
             if route.path == "/api/info":
-                with self.server.lock:
-                    sessions = []
-                    for p in self.server.cfg.output_root.glob("*/session.sqlite3"):
-                        store = checked_store(self.server.cfg, p.parent.name)
-                        try:
-                            row = store.session()
-                            item = {k: row.get(k) for k in ("session_id", "title", "state", "created_utc", "started_utc")}
-                            from .meeting_metadata import read as report_metadata, meeting_clock
-                            from . import speaker_dossier
-                            item.update(report_metadata(store))
-                            moment, source = meeting_clock(row, item.get("scheduled_for", ""))
-                            item["meeting_time"] = moment
-                            item["meeting_time_source"] = source
-                            item["speaker_count"] = len(speaker_dossier.summary(store))
-                            if row["state"] in ("starting", "recording", "draining") and not process_alive(row.get("pid")):
-                                item["state"] = "interrupted"
-                            sessions.append(item)
-                        finally:
-                            store.db.close()
-                    sessions.sort(key=_meeting_sort_key, reverse=True)
                 cfg = self.server.cfg
+                sessions = meeting_history(cfg)
                 defaults=preferences.read(cfg)
                 from .glossary import catalog
                 credential_ready = True
@@ -565,7 +666,7 @@ class Handler(BaseHTTPRequestHandler):
             if route.path in ('/api/notebook','/api/notebook/image'):
                 from . import notebook
                 query=parse_qs(route.query)
-                with self.server.lock:
+                with self.server.operation():
                     store=checked_store(self.server.cfg,query.get('session_id',[''])[0])
                     try:
                         if route.path.endswith('/image'):
@@ -574,15 +675,23 @@ class Handler(BaseHTTPRequestHandler):
                         return self.respond(200,notebook.read(store))
                     finally:
                         store.db.close()
+            if route.path == "/api/caption":
+                sid = parse_qs(route.query).get("session_id", [""])[0]
+                if not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", sid):
+                    raise ValueError("无效的会话编号")
+                status = json.loads((self.server.cfg.output_root / sid / "status.json").read_text(encoding="utf-8"))
+                return self.respond(200, {k:status.get(k) for k in ("session_id","updated_utc","asr_final","asr_partial")})
             if route.path == "/api/snapshot":
                 sid = parse_qs(route.query).get("session_id", [""])[0]
-                with self.server.lock:
-                    result = snapshot(self.server.cfg, sid)
+                result = snapshot(self.server.cfg, sid)
+                previous = parse_qs(route.query).get("sections")
+                if previous:
+                    result = section_update(result, previous[0])
                 return self.respond(200, result)
             if route.path == "/api/speakers/dossier":
                 from . import meeting_metadata, speaker_dossier
                 sid = parse_qs(route.query).get("session_id", [""])[0]
-                with self.server.lock:
+                with self.server.operation():
                     store = checked_store(self.server.cfg, sid)
                     try:
                         return self.respond(200, {"ok": True, "session_id": sid,
@@ -593,25 +702,29 @@ class Handler(BaseHTTPRequestHandler):
             return self.respond(404, {"error": "Not found"})
         except (ValueError, FileNotFoundError) as exc:
             return self.respond(400, {"error": str(exc)})
+        except TimeoutError as exc:
+            return self.respond(503, {"error": str(exc)})
         except Exception as exc:
             return self.respond(500, {"error": str(exc)})
 
+    def discard_rejected_body(self):
+        # On Windows unread request bytes can reset the connection before the error arrives.
+        previous_timeout=self.connection.gettimeout()
+        try:
+            size=int(self.headers.get('Content-Length','0'))
+            if 0<size<=17*1024*1024:
+                deadline=time.monotonic()+.25
+                while size and time.monotonic()<deadline:
+                    self.connection.settimeout(max(.001,deadline-time.monotonic()))
+                    part=self.rfile.read1(min(size,65536))
+                    if not part:break
+                    size-=len(part)
+        except (OSError,ValueError):pass
+        finally:self.connection.settimeout(previous_timeout)
+
     def do_POST(self):
         if not self.authorized():
-            # On Windows, closing with unread POST bytes can reset the socket
-            # before the client sees our 403. Drain only a bounded normal body.
-            previous_timeout=self.connection.gettimeout()
-            try:
-                size=int(self.headers.get('Content-Length','0'))
-                if 0<size<=17*1024*1024:
-                    deadline=time.monotonic()+.25
-                    while size and time.monotonic()<deadline:
-                        self.connection.settimeout(max(.001,deadline-time.monotonic()))
-                        part=self.rfile.read1(min(size,65536))
-                        if not part:break
-                        size-=len(part)
-            except (OSError,ValueError):pass
-            finally:self.connection.settimeout(previous_timeout)
+            self.discard_rejected_body()
             return self.respond(403, {"error": "Invalid origin or token"})
         try:
             size = int(self.headers.get("Content-Length", "0"))
@@ -620,6 +733,7 @@ class Handler(BaseHTTPRequestHandler):
             dossier_body=route_path in ('/api/speakers/dossier','/api/speakers/profile','/api/meeting/speaker-profile')
             maximum=17*1024*1024 if upload else (1000000 if route_path=='/api/notebook' or route_path.startswith('/api/review/') or route_path.startswith('/api/reading/') or dossier_body else 16384)
             if not 0 < size <= maximum:
+                self.discard_rejected_body()
                 raise ValueError("Invalid body size")
             data = json.loads(self.rfile.read(size))
             route = urlsplit(self.path).path
@@ -628,7 +742,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.respond(200,save(self.server.cfg,data))
             if route.startswith('/api/review/') or route in ('/api/speakers/new','/api/speakers/merge','/api/speakers/rename','/api/speakers/bulk'):
                 from . import review_layers as review,meeting_speakers as speakers
-                with self.server.lock:
+                with self.server.operation():
                     store=checked_store(self.server.cfg,data.get('session_id',''))
                     try:
                         if route=='/api/review/read':result=review.details(store,data.get('segment_ids'))
@@ -649,7 +763,7 @@ class Handler(BaseHTTPRequestHandler):
                     finally:store.db.close()
             if route == '/api/reading/save':
                 from . import reading_pages, meeting_edits as edits
-                with self.server.lock:
+                with self.server.operation():
                     store = checked_store(self.server.cfg, data.get('session_id', ''))
                     try:
                         reading_pages.save(store, data)
@@ -673,7 +787,7 @@ class Handler(BaseHTTPRequestHandler):
                         store.db.close()
             if route == '/api/web-chat':
                 from . import web_assistant
-                with self.server.lock:
+                with self.server.operation():
                     store = checked_store(self.server.cfg, data.get('session_id', ''))
                     try:
                         chat = web_assistant.enqueue(store, data.get('request_id'), data.get('prompt'),data.get('kind','question'))
@@ -685,14 +799,14 @@ class Handler(BaseHTTPRequestHandler):
                     'model':self.server.cfg.runner.openai.model, 'queued':True})
             if route in ('/api/workspace/edit', '/api/live/config', '/api/live/edit','/api/live/request'):
                 from . import meeting_edits, meeting_live
-                with self.server.lock:
+                with self.server.operation():
                     store = checked_store(self.server.cfg, data.get('session_id', ''))
                     try:
                         if route in ('/api/live/edit','/api/live/request'):
                             from . import realtime_summary
                             (realtime_summary.edit if route.endswith('/edit') else realtime_summary.enqueue)(store,data)
                             workspace = meeting_edits.state(store)
-                            workspace['live'] = meeting_live.state(store)
+                            workspace['live'] = meeting_live.dashboard_state(store)
                         elif route == '/api/live/config':
                             if 'academic' not in data and 'meetingType' not in data and not meeting_live._read(store).get('manualMode'):
                                 data=dict(data,academic=preferences.effective(self.server.cfg,store)['defaultMeetingType']=='academic')
@@ -704,7 +818,7 @@ class Handler(BaseHTTPRequestHandler):
                             command = data.get('command') or {key:data.get(key) for key in
                                 ('operation_id','expected_revision','operations')}
                             workspace = meeting_edits.apply(store, command, actor='human')
-                            workspace['live'] = meeting_live.state(store)
+                            workspace['live'] = meeting_live.dashboard_state(store)
                         return self.respond(200, {'ok':True, 'workspace':workspace})
                     except meeting_edits.WorkspaceConflict as error:
                         return self.respond(409, {'error':str(error), 'workspace':meeting_edits.state(store)})
@@ -712,17 +826,18 @@ class Handler(BaseHTTPRequestHandler):
                         store.db.close()
             if route == '/api/meeting/metadata':
                 from .meeting_metadata import save as save_metadata
-                with self.server.lock:
+                with self.server.operation():
                     store=checked_store(self.server.cfg,data.get('session_id',''))
                     try:
                         # A meeting pre-created via "new meeting" keeps its
                         # explicit name even after recording starts.
                         from .meeting_metadata import is_planned_origin
                         planned = store.session()["state"] == STATE_PLANNED or is_planned_origin(store)
-                        return self.respond(200,{'ok':True,'session_id':store.session_id,**save_metadata(store,data.get('presenter',''),data.get('report_title',''),display_title=not planned)})
+                        result = {'ok':True,'session_id':store.session_id,**save_metadata(store,data.get('presenter',''),data.get('report_title',''),display_title=not planned)}
                     finally:store.db.close()
+                return self.respond(200, result)
             if route == '/api/meetings/create':
-                with self.server.lock:
+                with self.server.operation():
                     result = create_meeting(
                         self.server.cfg,
                         title=str(data.get('title', '')),
@@ -739,7 +854,7 @@ class Handler(BaseHTTPRequestHandler):
                 for key in ('title', 'agenda', 'presenter', 'report_title', 'scheduled_for', 'location'):
                     if key in data:
                         fields[key] = data[key] if isinstance(data[key], str) else str(data[key] or '')
-                with self.server.lock:
+                with self.server.operation():
                     result = update_meeting(self.server.cfg, sid, **fields)
                 return self.respond(200, {'ok': True, **result})
             if route == '/api/open-external':
@@ -751,7 +866,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.respond(200 if opened else 500, {'ok': opened, 'url': target} if opened else {'error': '系统未能打开浏览器'})
             if route == '/api/meeting/speaker-profile':
                 from . import speaker_dossier
-                with self.server.lock:
+                with self.server.operation():
                     store = checked_store(self.server.cfg, data.get('session_id', ''))
                     try:
                         saved = speaker_dossier.save_single_profile(
@@ -769,7 +884,7 @@ class Handler(BaseHTTPRequestHandler):
                         store.db.close()
             if route == '/api/speakers/dossier':
                 from . import speaker_dossier
-                with self.server.lock:
+                with self.server.operation():
                     store = checked_store(self.server.cfg, data.get('session_id', ''))
                     try:
                         saved = speaker_dossier.save(store, data.get('speakers'))
@@ -778,7 +893,7 @@ class Handler(BaseHTTPRequestHandler):
                         store.db.close()
             if route == '/api/speakers/profile':
                 from . import speaker_dossier
-                with self.server.lock:
+                with self.server.operation():
                     store = checked_store(self.server.cfg, data.get('session_id', ''))
                     try:
                         saved = speaker_dossier.save_profile(
@@ -794,13 +909,13 @@ class Handler(BaseHTTPRequestHandler):
                         store.db.close()
             if route == '/api/notebook/export':
                 from .notebook import combined_markdown
-                with self.server.lock:
+                with self.server.operation():
                     store=checked_store(self.server.cfg,data.get('session_id',''))
                     try:return self.respond(200,{'markdown':combined_markdown(store)})
                     finally:store.db.close()
             if route in ('/api/notebook','/api/notebook/image'):
                 from . import notebook
-                with self.server.lock:
+                with self.server.operation():
                     store=checked_store(self.server.cfg,data.get('session_id',''))
                     try:
                         result=notebook.add_image(store,data) if route.endswith('/image') else notebook.save(store,data.get('text'),data.get('revision'))
@@ -813,7 +928,7 @@ class Handler(BaseHTTPRequestHandler):
                 seconds=data.get('seconds')
                 if type(seconds) is not int or not 10<=seconds<=300:
                     raise ValueError('Summary interval must be an integer from 10 to 300 seconds')
-                with self.server.lock:
+                with self.server.operation():
                     control=None
                     if data.get('session_id'):
                         store=checked_store(self.server.cfg,data['session_id'])
@@ -842,7 +957,7 @@ class Handler(BaseHTTPRequestHandler):
             if route == "/api/history/delete":
                 if data.get("confirm_session_id") != sid:
                     raise ValueError("删除确认与所选会议不一致")
-                with self.server.lock:
+                with self.server.operation():
                     result = archive_session(self.server.cfg, sid)
                     if self.server.active == sid:
                         self.server.active = None
@@ -850,7 +965,7 @@ class Handler(BaseHTTPRequestHandler):
             store = checked_store(self.server.cfg, sid)
             store.db.close()
             if route in ('/api/summary/retry', '/api/summary/overview', '/api/assistant/query'):
-                with self.server.lock:
+                with self.server.operation():
                     store=checked_store(self.server.cfg,sid)
                     try:
                         from .db import utc_now
@@ -927,6 +1042,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.respond(200, {"ok": True, **result})
         except (ValueError, PermissionError, FileNotFoundError) as exc:
             return self.respond(400, {"error": str(exc)})
+        except TimeoutError as exc:
+            return self.respond(503, {"error": str(exc)})
         except Exception as exc:
             return self.respond(500, {"error": str(exc)})
 
@@ -953,7 +1070,7 @@ def ensure_dashboard(cfg):
     cfg.translation.poll_wait_ms = min(cfg.translation.poll_wait_ms, 1000)
     # A new implementation must not silently reuse a daemon with old Python code.
     fingerprint = b''.join(Path(__file__).with_name(name).read_bytes() for name in
-        ('dashboard.py', 'service.py', 'meeting_edits.py', 'meeting_live.py', 'realtime_summary.py', 'summary_preferences.py', 'web_assistant.py', 'web_translation.py', 'reading_pages.py'))
+        ('dashboard.py', 'recorder.py', 'db.py', 'store.py', 'service.py', 'meeting_edits.py', 'meeting_live.py', 'realtime_summary.py', 'live_digest.py', 'summary_preferences.py', 'web_assistant.py', 'web_translation.py', 'reading_pages.py'))
     digest = hashlib.sha256(json.dumps(to_plain(cfg), sort_keys=True).encode() + fingerprint).hexdigest()[:16]
     runtime = cfg.output_root / "_live"
     runtime.mkdir(parents=True, exist_ok=True)
@@ -973,7 +1090,7 @@ def ensure_dashboard(cfg):
             try:
                 info = json.loads(ready.read_text(encoding="utf-8"))
                 if info.get("audio_runtime") == "desktop":
-                    _request(info, "/api/info")
+                    _request(info, "/api/health")
                     return info
             except (OSError, ValueError):
                 pass
@@ -1002,7 +1119,7 @@ def ensure_dashboard(cfg):
                 try:
                     info = json.loads(ready.read_text(encoding="utf-8"))
                     if info.get("instance") == instance:
-                        _request(info, "/api/info")
+                        _request(info, "/api/health")
                         return info
                 except (OSError, ValueError):
                     pass

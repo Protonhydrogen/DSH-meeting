@@ -219,6 +219,7 @@ def start_session(
         raise ValueError("Invalid recording source")
     sid = session_id or session_dir_name()
     reused: dict[str, Any] | None = None
+    resume = False
     if session_id:
         if not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", session_id):
             raise ValueError("无效的会议编号")
@@ -227,7 +228,15 @@ def start_session(
         existing = Store.open(cfg.output_root, sid)
         try:
             row = existing.session()
-            if row["state"] != STATE_PLANNED:
+            resume = row["state"] in (STATE_RECORDING, STATE_DRAINING, STATE_STARTING) and not process_alive(row.get("pid"))
+            if resume:
+                # Claim the interrupted record atomically before launching its replacement.
+                with existing.db.tx() as conn:
+                    claim = conn.execute("UPDATE sessions SET state=?,pid=?,updated_utc=? WHERE session_id=? AND state=? AND pid IS ?",
+                                         (STATE_STARTING, os.getpid(), utc_now(), sid, row["state"], row.get("pid")))
+                    if claim.rowcount != 1:
+                        raise ValueError("会议正在恢复录音")
+            elif row["state"] != STATE_PLANNED:
                 raise ValueError("只有筹备中的会议可以从头开始录音")
             reused = {
                 "created_utc": row.get("created_utc"),
@@ -237,7 +246,7 @@ def start_session(
             }
         finally:
             existing.db.close()
-    store = Store.create(
+    store = Store.open(cfg.output_root, sid) if resume else Store.create(
         cfg.output_root,
         sid,
         cfg,
@@ -255,6 +264,10 @@ def start_session(
         conn.execute("INSERT OR REPLACE INTO meta(key,value) VALUES ('capture_source',?)", (source,))
         if dsh_auto_summary and cfg.privacy.allow_cloud_notes:
             conn.execute("INSERT OR REPLACE INTO meta(key,value) VALUES ('dsh_auto_summary','1')")
+    if cfg.privacy.allow_cloud_notes and json.loads(store.session()['config_json']).get('privacy',{}).get('allow_cloud_notes'):
+        from . import meeting_live, summary_preferences
+        if 'enabled' not in meeting_live._read(store):
+            meeting_live.configure(store, dict(enabled=True, academic=summary_preferences.effective(cfg,store)['defaultMeetingType']=='academic'))
     rec_cfg = RecorderConfig(
         session_id=sid,
         output_root=cfg.output_root,
@@ -272,16 +285,22 @@ def start_session(
     # to (and reproduced with) the settings that produced it.
     assert store.paths is not None
     snapshot = store.paths.root / "config.snapshot.yaml"
-    _write_config_snapshot(cfg, snapshot)
+    if not resume or not snapshot.exists():
+        _write_config_snapshot(cfg, snapshot)
 
-    pid = spawn_service(
-        cfg,
-        sid,
-        source=source,
-        wav_path=wav_path,
-        realtime=realtime,
-        config_path=str(snapshot),
-    )
+    try:
+        pid = spawn_service(
+            cfg,
+            sid,
+            source=source,
+            wav_path=wav_path,
+            realtime=realtime,
+            config_path=str(snapshot),
+        )
+    except Exception:
+        if resume:
+            store.set_pid(0)
+        raise
     store.set_pid(pid)
     return {
         "session_id": sid,

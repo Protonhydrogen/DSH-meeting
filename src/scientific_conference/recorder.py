@@ -37,8 +37,9 @@ from typing import Any
 import numpy as np
 
 from . import SKILL_VERSION
-from .asr import ASR_SAMPLE_RATE, RECORDING_BACKENDS, StreamingTranscriber, build_backend, select_recording_backend
-from .asr.qwen import QWEN_BACKEND, QwenTranscriber
+from .asr import ASR_SAMPLE_RATE, RECORDING_BACKENDS, build_backend, select_recording_backend
+from .asr.registry import make_stream, policy
+from .asr.qwen import QwenBackend  # public compatibility alias for existing integrations
 from .asr.streaming import StableSegment
 from .audio import StreamingResampler, open_source, write_wav_int16
 from .audio.sources import AudioSource
@@ -96,6 +97,7 @@ class Recorder:
         self.asr_q: queue.Queue[Any] = queue.Queue(maxsize=cfg.audio.queue_max_chunks)
 
         self._stop = threading.Event()
+        self._caption_changed = threading.Event()
         self._capture_done = threading.Event()
         self._convert_done = threading.Event()
         self._stop_reason = "manual"
@@ -114,19 +116,35 @@ class Recorder:
             selected = profile(self._glossary_profile)
             self.store.set_speaker('smart_' + selected['id'], selected['speaker'], 'manual')
         self._diarizer = None
-        self._transcriber: StreamingTranscriber | QwenTranscriber | None = None
+        self._transcriber: Any = None
         self._frames_read = 0
         self._frames_converted = 0
-        self._chunk_index = 0
+        last = store.db.query_one("SELECT MAX(chunk_index) AS idx, MAX(end_ms) AS end_ms FROM audio_chunks")
+        self._chunk_index = last["idx"] or 0
+        # A crash may leave a finished WAV ahead of its database transaction.
+        for directory in (store.paths.audio, store.paths.converted):
+            for path in directory.glob("chunk_*.wav"):
+                suffix = path.stem[6:]
+                if suffix.isdecimal():
+                    self._chunk_index = max(self._chunk_index, int(suffix))
+        segment_end = store.db.query_one("SELECT MAX(end_ms) AS ms FROM segments")["ms"] or 0
+        self._resume_ms = max(last["end_ms"] or 0, segment_end)
+        for table, key in (("turns","turn"), ("talks","talk")):
+            serial = store.db.query_one(f"SELECT MAX(CAST(substr({key}_id, {len(key)+2}) AS INTEGER)) AS n FROM {table}")
+            setattr(self._segmenter, f"_{key}_n", serial["n"] or 0)
         self._chunk_buf_src: list[np.ndarray] = []
         self._chunk_buf_16k: list[np.ndarray] = []
         self._chunk_buf_frames = 0
-        self._chunk_start_ms = 0
-        self._last_chunk_end_ms = 0
+        self._chunk_start_ms = self._resume_ms
+        self._last_chunk_end_ms = last["end_ms"] or 0
         self._totals = {"segments": 0, "turns": 0, "talks": 0, "events": 0, "gaps": 0, "dropped": 0}
         self._last_gap_ms = 0
-        self._asr_clock_ms = 0
+        self._asr_clock_ms = self._resume_ms
+        self._caption_final = None
         self._asr_error: str | None = None
+        self._warmup = None
+        self._model_state = "ready"
+        self._model_warning = ""
         self._status_error: str | None = None
         self.backlog: dict[str, int] = {"raw": 0, "asr": 0}
         self.last_error: str | None = None
@@ -142,6 +160,15 @@ class Recorder:
             self._setup()
             self.startup_phase = "starting_capture"
             self._source.start()
+            if self._resume_ms:
+                for turn in self.store.turns():
+                    if turn['state'] in ('open','closing'):
+                        self._finalize_turn(Action("finalize_turn", turn_id=turn['turn_id'], end_ms=self._resume_ms,
+                                                   speaker_id=turn['speaker_id'], reason='recorder_interrupted'))
+                for talk in self.store.talks():
+                    if talk['state'] == 'open':
+                        self._close_talk(Action("close_talk", talk_id=talk['talk_id'], end_ms=self._resume_ms,
+                                                speaker_id=talk['speaker_id'], reason='recorder_interrupted'))
         except Exception as exc:
             self._fatal(exc)
             return 1
@@ -197,11 +224,15 @@ class Recorder:
                         )
                     for action in actions:
                         self._apply_action(action)
-                status_interval = 0.5 if self._backend.name == QWEN_BACKEND or self._pending_asr else 2.0
-                if time.monotonic() - last_status >= status_interval:
+                status_interval = 0.5 if self._pending_asr else policy(self._backend.name).status_seconds
+                if self._caption_changed.is_set() or time.monotonic() - last_status >= status_interval:
+                    self._caption_changed.clear()
                     self._write_status()
                     last_status = time.monotonic()
-                time.sleep(self.rec_cfg.tick_ms / 1000.0)
+                # Wake the status writer on new text without doing file I/O on the ASR thread.
+                tick = self.rec_cfg.tick_ms / 1000.0
+                if self._caption_changed.wait(tick):
+                    self._stop.wait(max(0, min(0.1, tick) - (time.monotonic() - last_status)))
         except KeyboardInterrupt:  # pragma: no cover
             self._stop_reason = "interrupt"
         finally:
@@ -212,7 +243,7 @@ class Recorder:
 
     def _session_ms(self) -> int:
         sr = self._source.sample_rate if self._source else 16000
-        return int(self._frames_converted / sr * 1000)
+        return self._resume_ms + int(self._frames_converted / sr * 1000)
 
     def request_stop(self, reason: str = "manual") -> None:
         self._stop_reason = reason
@@ -231,9 +262,17 @@ class Recorder:
         self.startup_phase = "loading_models"
         self._write_status()
         self._resampler = StreamingResampler(source.sample_rate, 16000)
-        self._backend = self._backend_factory() if self._backend_factory else build_backend(cfg)
+        if not self._backend_factory and policy(cfg.asr.backend).deferred and self.rec_cfg.source != "file":
+            # Live WAV capture has priority over model startup. File imports remain synchronous.
+            self._backend = policy(cfg.asr.backend).factory(cfg)
+            self._warmup = self._backend.prepare
+            self._model_state = "loading"
+            # Bound the backlog; the WAV writer remains independent if the queue fills.
+            self.asr_q = queue.Queue(maxsize=max(cfg.audio.queue_max_chunks, policy(cfg.asr.backend).backlog))
+        else:
+            self._backend = self._backend_factory() if self._backend_factory else build_backend(cfg)
         self._diarizer = load_diarizer(cfg)
-        self._transcriber = self._new_transcriber(self._backend, 0)
+        self._transcriber = self._new_transcriber(self._backend, self._resume_ms)
         self.store.set_control(
             sample_rate=source.sample_rate,
             channels=source.channels,
@@ -245,22 +284,7 @@ class Recorder:
         gate = load_vad(cfg)
         for note in getattr(gate, "fallback_notes", []):
             self.store.log("warning", note)
-        if backend.name == QWEN_BACKEND:
-            return QwenTranscriber(
-                backend, gate, session_offset_ms=offset_ms,
-                max_window_ms=round(cfg.asr.qwen.max_utterance_seconds * 1000),
-                preroll_ms=max(500, cfg.vad.min_speech_ms + cfg.vad.pad_ms + 100),
-                end_hold_ms=max(0, gate.min_silence_ms - gate.pad_ms) + gate.frame_samples * 1000 / ASR_SAMPLE_RATE,
-                diarizer=self._diarizer,
-            )
-        return StreamingTranscriber(
-            backend, gate, session_offset_ms=offset_ms,
-            max_window_ms=cfg.asr.max_window_ms,
-            overlap_ms=max(1000, cfg.vad.pad_ms * 4),
-            min_segment_ms=cfg.asr.min_segment_ms,
-            preroll_ms=max(300, cfg.vad.pad_ms + 200),
-            diarizer=self._diarizer,
-        )
+        return make_stream(cfg, backend, gate, offset_ms, self._diarizer)
 
     def _start_threads(self) -> None:
         self._threads = [
@@ -315,12 +339,12 @@ class Recorder:
                     if self._capture_done.is_set() and self.raw_q.empty():
                         break
                     continue
-                start_ms = int(self._frames_converted / sr * 1000)
+                start_ms = self._resume_ms + int(self._frames_converted / sr * 1000)
                 mono = block if block.ndim == 1 else block.mean(axis=1)
                 mono_f = mono.astype(np.float32) / 32768.0
                 resampled = self._resampler.process(mono_f)
                 self._frames_converted += block.shape[0]
-                end_ms = int(self._frames_converted / sr * 1000)
+                end_ms = self._resume_ms + int(self._frames_converted / sr * 1000)
 
                 self._chunk_buf_src.append(np.asarray(block, dtype=np.int16))
                 if resampled.size:
@@ -381,11 +405,11 @@ class Recorder:
 
     def _queue_asr_audio(self, start_ms, end_ms, audio):
         item = (start_ms, end_ms, audio)
-        live_qwen = self._backend.name == QWEN_BACKEND and (
+        nonblocking = policy(self._backend.name).nonblocking and (
             self.rec_cfg.source != "file" or self.rec_cfg.realtime
         )
         try:
-            if live_qwen:
+            if nonblocking:
                 # A slow inference service must never hold up live WAV persistence.
                 self.asr_q.put_nowait(item)
             else:
@@ -396,7 +420,7 @@ class Recorder:
                            {"start_ms": start_ms, "end_ms": end_ms})
 
     def _restore_asr_clock(self, start_ms):
-        if self._backend.name != QWEN_BACKEND:
+        if not policy(self._backend.name).restore_clock:
             return
         previous = self._transcriber.stream_ms
         # The resampler holds a sub-millisecond filter tail in normal operation.
@@ -411,9 +435,59 @@ class Recorder:
                 "start_ms": round(previous), "end_ms": start_ms, "backend": self._backend.name,
             })
 
+    def _await_live_model(self):
+        """Start the model off the capture path. Stopping never waits for a slow launcher."""
+        if self._warmup is None:
+            return True
+        prepare = self._warmup
+        ready = threading.Event()
+        errors = []
+
+        def load():
+            try:
+                prepare()
+            except Exception as exc:
+                errors.append(str(exc) or type(exc).__name__)
+            finally:
+                ready.set()
+
+        while True:
+            ready.clear()
+            errors.clear()
+            threading.Thread(target=load, name="live-asr-warmup", daemon=True).start()
+            while not ready.wait(0.2):
+                if self._stop.is_set():
+                    self._model_state = "incomplete"
+                    self._model_warning = "停止时模型仍在加载，已录音频保留，转写未完成。"
+                    self.store.log("warning", self._model_warning)
+                    return False
+                if self._pending_asr:
+                    self._apply_pending_asr()
+                    if not policy(self._backend.name).deferred:
+                        self._model_state, self._model_warning = "ready", ""
+                        return True
+            if not errors:
+                self._model_state, self._model_warning = "ready", ""
+                return True
+            self._model_state = "retry"
+            self._model_warning = "转写暂不可用，录音仍在继续，稍后自动重试：" + errors[0][:200]
+            self.store.log("warning", self._model_warning)
+            for _ in range(120):
+                if self._stop.wait(0.5):
+                    self._model_state = "incomplete"
+                    self._model_warning = "录音已停止，转写未完成，请保留音频。"
+                    return False
+                if self._pending_asr:
+                    self._apply_pending_asr()
+                    if not policy(self._backend.name).deferred:
+                        self._model_state, self._model_warning = "ready", ""
+                        return True
+
     def _asr_loop(self) -> None:
         assert self._transcriber is not None
         try:
+            if not self._await_live_model():
+                return
             while True:
                 try:
                     item = self.asr_q.get(timeout=0.5)
@@ -423,12 +497,34 @@ class Recorder:
                     if not self._stop.is_set():
                         self._apply_pending_asr()
                     continue
-                start_ms, _, audio = item
+                start_ms, end_ms, audio = item
                 self._restore_asr_clock(start_ms)
+                # Under load amortize VAD and HTTP overhead across contiguous blocks.
+                # A gap still starts a fresh stream at its own timestamp.
+                batch_ms = policy(self._backend.name).batch_ms
+                if batch_ms and self.asr_q.qsize() > 2:
+                    pieces = [audio]
+                    while end_ms - start_ms < batch_ms:
+                        try:
+                            following = self.asr_q.get_nowait()
+                        except queue.Empty:
+                            break
+                        if following[0] != end_ms:
+                            with self._state_lock:
+                                for seg in self._transcriber.push(np.concatenate(pieces)):
+                                    self._place_segment(seg)
+                            self._restore_asr_clock(following[0])
+                            start_ms, pieces = following[0], []
+                        end_ms = following[1]
+                        pieces.append(following[2])
+                    audio = np.concatenate(pieces)
                 if not self._stop.is_set():
                     self._apply_pending_asr()
                 self._apply_pending_profile()
+                previous_partial = getattr(self._transcriber, "partial", "")
                 segments = self._transcriber.push(audio)
+                if previous_partial != getattr(self._transcriber, "partial", ""):
+                    self._caption_changed.set()
                 with self._state_lock:
                     for seg in segments:
                         self._place_segment(seg)
@@ -481,6 +577,8 @@ class Recorder:
             backend=self._backend.name if self._backend else None,
             window_id=seg.window_id,
         )
+        self._caption_final = dict(segment_id=seg.segment_id, text=seg.text, end_ms=seg.end_ms)
+        self._caption_changed.set()
         self._totals["segments"] += 1
 
     def _current_turn_revision(self) -> int:
@@ -684,7 +782,7 @@ class Recorder:
                 position = old_stream.stream_ms - tail.size * 1000 / ASR_SAMPLE_RATE
                 new_stream = self._new_transcriber(backend, position)
                 seeded_segments = new_stream.push(tail) if tail.size else []
-                if backend_name == "faster_whisper" and self._glossary_profile:
+                if hasattr(backend, "initial_prompt") and self._glossary_profile:
                     from .glossary import prompt
                     backend.initial_prompt = prompt(self._glossary_profile)
                 details = {
@@ -867,6 +965,8 @@ class Recorder:
         self.backlog = {"raw": self.raw_q.qsize(), "asr": self.asr_q.qsize()}
         status = {
             "startup_phase": self.startup_phase,
+            "model_state": self._model_state,
+            "model_warning": self._model_warning,
             "schema_version": "1.0",
             "session_id": self.session_id,
             "state": self.store.session_state(),
@@ -890,6 +990,7 @@ class Recorder:
             "open_talk": (self._segmenter.current_talk.talk_id if self._segmenter.current_talk else None),
             "diarization": self._diarizer.info() if self._diarizer else None,
             "asr": self._backend.info() if self._backend else None,
+            "asr_final": self._caption_final,
             "asr_partial": getattr(self._transcriber, "partial", ""),
             "asr_switch": self._asr_switch,
             "last_error": self.last_error,

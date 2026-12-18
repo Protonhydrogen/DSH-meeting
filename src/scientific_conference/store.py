@@ -144,11 +144,11 @@ class Store:
         return store
 
     @classmethod
-    def open(cls, output_root: Path, session_id: str) -> "Store":
+    def open(cls, output_root: Path, session_id: str, *, read_timeout: float | None = None) -> "Store":
         paths = session_paths(output_root, session_id)
         if not paths.db.exists():
             raise StoreError(f"session database not found: {paths.db}")
-        return cls(Database(paths.db), session_id, paths)
+        return cls(Database(paths.db, read_timeout=read_timeout), session_id, paths)
 
     # -- accessors ------------------------------------------------------
     def session(self) -> dict[str, Any]:
@@ -638,6 +638,7 @@ class Store:
         skill_version: str = SKILL_VERSION,
         provisional: bool = False,
         validate_source=None,
+        on_publish=None,
     ) -> tuple[str, bool, str | None]:
         """Persist a note.
 
@@ -728,6 +729,8 @@ class Store:
                 " AND (source_revision<? OR (source_revision=? AND (provisional=1 OR ?=0)))",
                 (now, self.session_id, mode, target_id, note_id, int(source_revision), int(source_revision), 1 if provisional else 0),
             )
+            if on_publish is not None:
+                on_publish(conn, note_id)
         return note_id, True, None
 
     def note(self, note_id: str) -> dict[str, Any] | None:
@@ -872,12 +875,21 @@ class Store:
                 "SELECT * FROM segment_translations WHERE session_id=? ORDER BY segment_id",
                 (self.session_id,),
             )
-        from .review_layers import translation_overlay
-        result=[translation_overlay(self,r) for r in rows]
-        existing={(r["segment_id"],r["target_lang"]) for r in result}
+        revisions = {r["segment_id"]:r["revision"] for r in self.db.query(
+            "SELECT segment_id,revision FROM review_heads WHERE session_id=? AND field='transcript'", (self.session_id,))}
+        saved = {r["key"]:int(r["value"]) for r in self.db.query(
+            "SELECT key,value FROM meta WHERE key GLOB 'translation_review:*'")}
+        result = [dict(row, stale_source=saved.get("translation_review:"+row["target_lang"]+":"+row["segment_id"],0)
+                       < revisions.get(row["segment_id"],0)) for row in rows]
+        existing={(r["segment_id"],r["target_lang"]):r for r in result}
         for h in self.db.query("SELECT * FROM review_heads WHERE session_id=? AND field LIKE 'translation:%' AND value IS NOT NULL",(self.session_id,)):
             lang=h["field"].split(":",1)[1]
-            if (not target_lang or target_lang==lang) and (h["segment_id"],lang) not in existing:
+            if target_lang and target_lang != lang:
+                continue
+            row = existing.get((h["segment_id"],lang))
+            if row is not None:
+                row.update(auto_text=row["text"],text=h["value"],human_confirmed=True,state="ok",review_revision=h["revision"],stale_source=False)
+            else:
                 result.append(dict(segment_id=h["segment_id"],target_lang=lang,text=h["value"],human_confirmed=True,state="ok",review_revision=h["revision"]))
         return result
 

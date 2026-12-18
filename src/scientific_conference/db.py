@@ -28,9 +28,9 @@ from typing import Any, Iterable, Iterator, Sequence
 
 from . import SCHEMA_VERSION
 
-def connect_readonly(path):
+def connect_readonly(path, *, timeout=5.0):
     """Use a bounded busy handler for readers without issuing write pragmas."""
-    return sqlite3.connect(path.resolve().as_uri()+'?mode=ro',uri=True,timeout=5.0)
+    return sqlite3.connect(path.resolve().as_uri()+'?mode=ro',uri=True,timeout=timeout)
 
 
 SCHEMA = """
@@ -300,17 +300,23 @@ def session_dir_name(now: datetime | None = None) -> str:
 class Database:
     """Thin, explicit wrapper around one SQLite file."""
 
-    def __init__(self, path: str | os.PathLike[str]):
+    def __init__(self, path: str | os.PathLike[str], *, read_timeout: float | None = None):
         self.path = Path(path)
-        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._read_timeout = read_timeout
         self._local = threading.local()
         self._init_lock = threading.Lock()
-        self._initialise()
+        if read_timeout is None:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            self._initialise()
 
     # -- connection handling ------------------------------------------------
     @property
     def conn(self) -> sqlite3.Connection:
         conn = getattr(self._local, "conn", None)
+        if conn is None and self._read_timeout is not None:
+            conn = connect_readonly(self.path, timeout=self._read_timeout)
+            conn.row_factory = sqlite3.Row
+            self._local.conn = conn
         if conn is None:
             conn = sqlite3.connect(str(self.path), timeout=30.0, isolation_level=None)
             conn.row_factory = sqlite3.Row
@@ -350,12 +356,19 @@ class Database:
     def _initialise(self) -> None:
         with self._init_lock:
             conn = self.conn
+            # Opening a current meeting for a snapshot must not take a writer lock.
+            # The signature changes whenever the schema text or its version changes.
+            import zlib
+            signature = zlib.crc32((SCHEMA_VERSION + SCHEMA).encode()) & 0x7fffffff
+            if conn.execute("PRAGMA user_version").fetchone()[0] == signature:
+                return
             conn.executescript(SCHEMA)
             conn.execute(
                 "INSERT INTO meta (key, value) VALUES ('schema_version', ?) "
                 "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                 (SCHEMA_VERSION,),
             )
+            conn.execute(f"PRAGMA user_version={signature}")
 
     # -- generic helpers ----------------------------------------------------
     def execute(self, sql: str, params: Sequence[Any] = ()) -> sqlite3.Cursor:

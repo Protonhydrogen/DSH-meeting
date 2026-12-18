@@ -195,7 +195,7 @@ def test_sidecar_protocol_and_windows_client_interoperate(monkeypatch):
     from pathlib import Path
     from types import SimpleNamespace
     from urllib.error import HTTPError
-    from urllib.request import ProxyHandler, Request, build_opener
+    from urllib.request import Request, urlopen
 
     from scientific_conference.asr.qwen import QwenBackend
     from scientific_conference.config import QwenAsrConfig
@@ -207,7 +207,7 @@ def test_sidecar_protocol_and_windows_client_interoperate(monkeypatch):
 
     class Model:
         def init_streaming_state(self, *, language, chunk_size_sec):
-            assert (language, chunk_size_sec) == ("Chinese", 2.0)
+            assert (language, chunk_size_sec) == ("Chinese", 1.0)
             return SimpleNamespace(text="", language=language, samples=0)
 
         def streaming_transcribe(self, samples, state):
@@ -215,7 +215,7 @@ def test_sidecar_protocol_and_windows_client_interoperate(monkeypatch):
             state.text = "模型草稿"
 
         def finish_streaming_transcribe(self, state):
-            assert state.samples == 4800
+            assert state.samples == 17600
             state.text = "正式转录"
 
     with ThreadingHTTPServer(("127.0.0.1", 0), service.Handler) as server:
@@ -226,14 +226,15 @@ def test_sidecar_protocol_and_windows_client_interoperate(monkeypatch):
             backend = QwenBackend(QwenAsrConfig(port=server.server_port), language_hints=["zh"])
             backend.prepare()
             backend.begin()
-            assert backend.push(audio(200))["text"] == "模型草稿"
+            assert backend.push(audio(200)) is None
+            assert backend.push(audio(800))["text"] == "模型草稿"
             assert backend.push(audio(100)) is None
             assert backend.finish()["text"] == "正式转录"
             request = Request(f"http://127.0.0.1:{server.server_port}/health",
                               headers={"Origin": "https://example.com"})
             import pytest
             with pytest.raises(HTTPError) as error:
-                build_opener(ProxyHandler({})).open(request, timeout=3)
+                urlopen(request, timeout=3)
             assert error.value.code == 403
         finally:
             server.shutdown()

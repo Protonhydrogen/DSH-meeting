@@ -1,6 +1,9 @@
 'use strict';
 const notebooks=new Map();let notebookId='', notebookClock=0, notebookTimeEdited=false;
 const notebookUrls=[];
+function refreshNotePreview(state){
+  try{window.renderNotebookPreview?.(state);}catch(error){console.error('Meeting preview failed',error);}
+}
 function notebookStatus(message){
   const labels={'Saved locally · personal_notes.md':'已自动保存','Select a meeting to add notes.':'选择会议后记录','Loading personal notes…':'正在加载笔记…','Unsaved changes…':'待保存…','Saving…':'正在保存…','Saving next changes…':'正在保存新修改…','Recovered local draft — Save to sync.':'已恢复本机草稿，请保存同步'};
   document.getElementById('notebook-status').textContent=labels[message]||message;
@@ -25,7 +28,7 @@ async function showNotebook(d){
       notebooks.set(id,state);
     }
     if(id!==notebookId)return;
-    $('personal-text').value=state.text;renderNotebookTimeline(state);window.renderNotebookPreview?.(state);$('personal-text').disabled=false;$('slide-files').disabled=false;
+    $('personal-text').value=state.text;renderNotebookTimeline(state);refreshNotePreview(state);$('personal-text').disabled=false;$('slide-files').disabled=false;
     $('notebook-save').disabled=false;$('notebook-stamp').disabled=false;
     notebookStatus(state.conflict?'Another tab changed the notes. Draft preserved; copy it before reloading.':state.dirty?'Recovered local draft — Save to sync.':'Saved locally · personal_notes.md');
     await renderSlideGallery(state);
@@ -34,7 +37,7 @@ async function showNotebook(d){
 function rememberDraft(state){try{localStorage.setItem(draftKey(state.id),JSON.stringify({text:state.text,revision:state.revision}));}catch{notebookStatus('Browser draft unavailable; click Save now.');}}
 function editNotebook(){
   const state=notebooks.get(notebookId);if(!state)return;
-  state.text=$('personal-text').value;window.renderNotebookPreview?.(state);state.dirty=true;rememberDraft(state);renderNotebookTimeline(state);
+  state.text=$('personal-text').value;refreshNotePreview(state);state.dirty=true;rememberDraft(state);renderNotebookTimeline(state);
   notebookStatus('Unsaved changes…');clearTimeout(state.timer);
   state.timer=setTimeout(()=>saveNotebook(state),650);
 }
@@ -65,7 +68,7 @@ async function renderSlideGallery(state){
     try{
       const response=await fetch('/api/notebook/image?session_id='+encodeURIComponent(state.id)+'&id='+encodeURIComponent(slide.id),{headers:{'X-Conference-Token':token}});
       if(!response.ok)throw Error('Image unavailable');const blob=await response.blob();
-      if(state.id!==notebookId)return;const url=URL.createObjectURL(blob);notebookUrls.push(url);img.src=url;state.imageUrls['attachments/'+slide.id]=url;window.renderNotebookPreview?.(state);
+      if(state.id!==notebookId)return;const url=URL.createObjectURL(blob);notebookUrls.push(url);img.src=url;state.imageUrls['attachments/'+slide.id]=url;refreshNotePreview(state);
       button.onclick=()=>{$('slide-full').src=url;$('slide-dialog').showModal();};
     }catch{caption.textContent+=' · image unavailable';}
   }
@@ -73,6 +76,7 @@ async function renderSlideGallery(state){
 async function uploadSlides(files){
   const state=notebooks.get(notebookId);if(!state){notebookStatus('Select a meeting first.');return;}
   let at;try{at=notebookTime();}catch(e){notebookStatus(e.message);return;}
+  notebookTimeEdited=false;
   for(const file of files){
     try{
       if(file.size>12*1024*1024)throw Error('Image exceeds 12 MB');
@@ -85,6 +89,27 @@ async function uploadSlides(files){
     }catch(e){if(state.id===notebookId)notebookStatus(file.name+': '+e.message);}
   }
 }
+let writingStart=null;
+const noteEditor=$('personal-text');
+noteEditor.placeholder='落笔和回车自动标记时间，点击时间点回听。图片可直接粘贴。';
+noteEditor.addEventListener('compositionstart',()=>{writingStart=noteEditor.value.trim()?null:notebookClock;});
+noteEditor.addEventListener('compositionend',()=>{
+  if(stampNextNote({target:noteEditor,inputType:'insertText'}))editNotebook();
+  writingStart=null;
+});
+function stampNextNote(e){
+  if(e.isComposing||!e.inputType?.startsWith('insert')||!notebooks.has(notebookId))return;
+  const editor=e.target,end=editor.selectionStart,prior=editor.value.slice(0,end);
+  const newline=['insertLineBreak','insertParagraph'].includes(e.inputType);
+  if(newline&&!prior.trim())return;
+  const pos=newline?end:prior.lastIndexOf('\n')+1;
+  if(!newline&&(pos!==0||!prior.trim()||/^\[\d+:\d\d\]/.test(editor.value)||notebooks.get(notebookId).text.trim()&&writingStart===null))return;
+  const stamp='['+clock(writingStart??notebookClock)+'] ';
+  editor.setRangeText(stamp,pos,pos,'preserve');
+  editor.setSelectionRange(end+stamp.length,end+stamp.length);
+  return true;
+}
+noteEditor.addEventListener('input',stampNextNote);
 $('personal-text').addEventListener('input',editNotebook);
 $('notebook-save').onclick=()=>saveNotebook(notebooks.get(notebookId));
 $('notebook-time').addEventListener('input',()=>notebookTimeEdited=true);

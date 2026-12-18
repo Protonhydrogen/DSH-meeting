@@ -58,6 +58,14 @@ def state(store):
             'slowSkipped':None if finalized else value.get('slowSkipped'), 'summary':_summary(value)}
 
 
+def dashboard_state(store):
+    from .live_digest import dashboard_digest
+    result = state(store)
+    result['realtime'] = dashboard_digest(result.get('realtime'), store.session_state() in ('closed','failed'),
+                                           result.get('through_ms',0))
+    return result
+
+
 def configure(store, data):
     if not isinstance(data, dict):
         raise ValueError('Invalid live map settings')
@@ -141,21 +149,47 @@ def _due(store, value, now):
     return True
 
 
-def pending(cfg, predicate=None):
+def pending(cfg, predicate=None, *, discovery=None):
     from .dashboard import checked_store
-    result = []
-    for path in cfg.output_root.glob('*/session.sqlite3'):
+    from .service import process_alive
+    from contextlib import closing
+    candidates = []
+    # Only the persistent worker keeps this hint. Every candidate is revalidated.
+    now = time.monotonic()
+    reuse = (discovery and discovery.get('root') == cfg.output_root
+             and discovery.get('active') and now < discovery['until'])
+    paths = discovery['active'] if reuse else cfg.output_root.glob('*/session.sqlite3')
+    active_paths = []
+    for path in paths:
         identifier = path.parent.name
         # Cheap read-only opt-in check avoids opening all historical databases.
         try:
-            with connect_readonly(path) as db:
-                row = db.execute('SELECT value FROM meta WHERE key=?', (KEY,)).fetchone()
-            if not row or not json.loads(row[0]).get('enabled'):
-                continue
+            with closing(connect_readonly(path)) as db:
+                row = db.execute("SELECT state,pid FROM sessions WHERE session_id=? AND EXISTS "
+                                 "(SELECT 1 FROM meta WHERE key=? AND json_extract(value,'$.enabled')=1)",
+                                 (identifier, KEY)).fetchone()
+            if row:
+                recording = row[0] in ('recording','draining') and process_alive(row[1])
+                candidates.append((not recording,identifier))
+                if recording:
+                    active_paths.append(path)
+        except (sqlite3.Error, ValueError, OSError, KeyError):
+            continue
+    result = []
+    if discovery is not None:
+        if not reuse:
+            discovery.update(root=cfg.output_root, until=now + 3)
+        discovery['active'] = active_paths
+    live_due = False
+    for historical, identifier in sorted(candidates):
+        if historical and live_due:
+            break
+        try:
             store = checked_store(cfg, identifier)
             try:
                 if (predicate or _due)(store, _read(store), time.time()):
                     result.append(identifier)
+                    live_due = not historical
             finally:
                 store.db.close()
         except (sqlite3.Error, ValueError, OSError, KeyError):

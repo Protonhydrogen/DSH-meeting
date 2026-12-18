@@ -45,6 +45,7 @@ export function createSdkRoot() {
 export function writeNativeToolSdk(root) {
   const modules = {
     'dsh-scope': 'export const scopeOf = ctx => ctx.agent;',
+    'dsh-tool-registry-native': 'export class NativeToolRegistry {}',
     'dsh-tool-executor-native': 'export class NativeToolExecutor { constructor(ctx) { this.ctx = ctx; } }',
   };
   for (const [name, source] of Object.entries(modules)) {
@@ -54,4 +55,14 @@ export function writeNativeToolSdk(root) {
     writeFileSync(join(pkg, 'index.js'), source);
   }
   return root;
+}
+
+
+export function attachScopedTools(agent) {
+  let selected;
+  agent.ctx = {agent, tools: {
+    restrict() { return () => {}; },
+    setExecutor(executor) { selected = executor; return () => { selected = undefined; }; },
+    selectExecutor() { return selected; },
+  }};
 }

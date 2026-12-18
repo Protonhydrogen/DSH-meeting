@@ -434,15 +434,16 @@ class Worker:
         while not self._stop.is_set():
             try:
                 if self._leader.stream is not None and (self.agent or model_status(self.cfg)['available']):
+                    from . import summary_preferences as prefs
+                    options = prefs.read(self.cfg)
+                    if options.get('provider'):
+                        self._stop.wait(2)
+                        continue
                     for identifier in meeting_live.pending(self.cfg,due):
                         if self._stop.is_set():
                             break
                         store = _open(self.cfg,identifier)
                         try:
-                            from . import summary_preferences as prefs
-                            options = prefs.read(self.cfg)
-                            if options.get('provider'):
-                                continue
                             work = summary.fast_prepare(store)
                             if work:
                                 job, system, material = work

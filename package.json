@@ -1,6 +1,6 @@
 {
   "name": "dsh-meetings",
-  "version": "0.4.21",
+  "version": "0.5.0",
   "description": "Local meeting recording, Whisper and Qwen transcription, and meeting notes in DeepSeek Harness.",
   "license": "MIT",
   "type": "module",

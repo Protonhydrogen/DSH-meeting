@@ -23,7 +23,7 @@ from urllib.request import Request, build_opener, ProxyHandler
 
 import pytest
 
-from scientific_conference import cli, service
+from scientific_conference import cli, service, speaker_dossier
 from scientific_conference.dashboard import _request, snapshot
 from scientific_conference.meeting_metadata import read as read_metadata
 from scientific_conference.store import STATE_PLANNED, Store, StoreError
@@ -199,9 +199,10 @@ def test_snapshot_of_planned_meeting_is_empty_but_carries_the_plan(cfg):
     assert snap["title"] == "筹备会议"
     assert snap["segments"] == []
     assert snap["notes"] == []
-    assert "speakers" not in snap
+    assert snap["speakers"] == []
     assert snap["scheduled_for"] == "2026-11-02T14:00"
     assert snap["location"] == "Room A"
+    assert snap["speaker_dossiers"] == []
     # 计划时间只是“计划”，不是录音开始时间
     assert snap["meeting_time"] == "2026-11-02T14:00"
     assert snap["meeting_time_source"] == "scheduled"
@@ -327,6 +328,31 @@ def test_update_meeting_rejects_remaking_an_active_recording(cfg):
 # ======================================================================
 # speaker directory before recording
 # ======================================================================
+def test_planned_meeting_holds_speaker_dossiers_before_recording(cfg):
+    info = planned(cfg, scheduled_for="2026-11-02T14:00")
+    session_id = info["session_id"]
+    store = opened(cfg, session_id)
+    try:
+        speakers = speaker_dossier.save(store, [
+            {"name": "Xingda Xie", "affiliation": "SIOC", "homepage": "https://example.edu/group",
+             "role": "presenter"},
+            {"name": "Second Speaker"},
+        ])
+        speaker_dossier.save_profile(
+            store, speakers[0]["id"], "## 公开简介\n研究方向：有机合成。",
+            sources=[{"title": "课题组主页", "url": "https://example.edu/group"}],
+        )
+    finally:
+        store.db.close()
+
+    snap = snapshot(cfg, session_id)
+    assert snap["state"] == STATE_PLANNED
+    light = snap["speaker_dossiers"]
+    assert [item["id"] for item in light] == [item["id"] for item in speakers]
+    assert all("bio_md" not in item for item in light)
+    assert light[0]["has_profile"] is True
+    assert light[0]["profile_status"] == "draft"
+    assert light[1]["has_profile"] is False
 
 
 # ======================================================================
@@ -357,6 +383,45 @@ def test_list_sessions_orders_by_meeting_time(cfg, monkeypatch):
 # ======================================================================
 # service.start_session(session_id=planned)
 # ======================================================================
+def test_start_session_from_planned_reuses_identity(cfg, monkeypatch):
+    info = planned(
+        cfg, title="秋季报告", agenda="议程第一项", presenter="Dr. Li", report_title="Topic",
+        scheduled_for="2026-11-02T14:00", location="Room A",
+    )
+    session_id = info["session_id"]
+    root = cfg.output_root / session_id
+    store = opened(cfg, session_id)
+    try:
+        before = store.session()
+        assert before["title"] == "秋季报告"
+        speakers = speaker_dossier.save(store, [{"name": "Xingda Xie", "affiliation": "SIOC"}])
+    finally:
+        store.db.close()
+    assert not (root / "config.snapshot.yaml").exists()
+
+    monkeypatch.setattr(service, "spawn_service", lambda *a, **k: 424242)
+    # 即使调用方传了报告题目，复用筹备会议也必须保留会议名称
+    started = service.start_session(cfg, session_id=session_id, title="Topic", consent=False)
+    assert started["session_id"] == session_id
+    assert started["state"] in ("starting", "recording")
+    assert (root / "config.snapshot.yaml").is_file()
+
+    store = opened(cfg, session_id)
+    try:
+        after = store.session()
+        assert after["state"] in ("starting", "recording")
+        assert after["created_utc"] == before["created_utc"]  # 创建时间保留
+        assert after["title"] == "秋季报告"
+        assert after["agenda"] == "议程第一项"
+        assert after["pid"] == 424242  # 用的是假 PID，不是真实录音进程
+        metadata = read_metadata(store)
+        assert metadata["presenter"] == "Dr. Li"
+        assert metadata["report_title"] == "Topic"
+        assert metadata["scheduled_for"] == "2026-11-02T14:00"
+        assert metadata["location"] == "Room A"
+        assert [item["id"] for item in speaker_dossier.read(store)] == [speakers[0]["id"]]
+    finally:
+        store.db.close()
 
 
 def test_start_session_rejects_unknown_session_id(cfg, monkeypatch):
@@ -428,7 +493,7 @@ def test_http_create_meeting_returns_planned_without_recording(cfg, dashboard, m
     item = next(s for s in info["sessions"] if s["session_id"] == session_id)
     assert item["state"] == STATE_PLANNED
     assert item["scheduled_for"] == "2026-11-02T14:00"
-    assert "speaker_count" not in item
+    assert item["speaker_count"] == 0
     assert item["meeting_time"] == "2026-11-02T14:00"
     assert item["meeting_time_source"] == "scheduled"
 
@@ -546,14 +611,134 @@ def test_http_update_meeting_rejects_active_recording_changes(cfg, dashboard):
     assert allowed["ok"] is True
 
 
+def test_http_speaker_dossier_roundtrip(cfg, dashboard):
+    _, http = dashboard
+    created = _request(http, "/api/meetings/create", {
+        "title": "带发言人的筹备会议", "scheduled_for": "2026-11-02T14:00", "location": "Room A",
+    })
+    session_id = created["session_id"]
+    directory = [
+        {"name": "Xingda Xie", "affiliation": "SIOC", "homepage": "https://example.edu/group",
+         "role": "presenter"},
+        {"name": "Second Speaker", "affiliation": "", "homepage": "", "role": "organizer"},
+    ]
+    saved = _request(http, "/api/speakers/dossier", {"session_id": session_id, "speakers": directory})
+    assert saved["ok"] is True
+    assert saved["session_id"] == session_id
+    assert [item["name"] for item in saved["speakers"]] == ["Xingda Xie", "Second Speaker"]
+    assert all(ID_RE.fullmatch(item["id"]) for item in saved["speakers"])
+
+    fetched = _request(http, "/api/speakers/dossier?session_id=" + session_id)
+    assert fetched["ok"] is True
+    assert fetched["session_id"] == session_id
+    assert fetched["speakers"] == saved["speakers"]
+    assert fetched["scheduled_for"] == "2026-11-02T14:00"
+    assert fetched["location"] == "Room A"
+
+    info = _request(http, "/api/info")
+    item = next(s for s in info["sessions"] if s["session_id"] == session_id)
+    assert item["speaker_count"] == 2
+    snap = _request(http, "/api/snapshot?session_id=" + session_id)
+    assert [entry["id"] for entry in snap["speaker_dossiers"]] == [
+        entry["id"] for entry in saved["speakers"]
+    ]
+    assert all("bio_md" not in entry for entry in snap["speaker_dossiers"])
 
 
+def test_http_speaker_dossier_validates_the_directory(cfg, dashboard):
+    _, http = dashboard
+    created = _request(http, "/api/meetings/create", {"title": "校验会议"})
+    session_id = created["session_id"]
+    bad_directories = [
+        [{"name": ""}],
+        [{"name": "a" * 121}],
+        [{"name": "No Homepage", "homepage": "ftp://example.edu"}],
+        [{"name": "Bad Role", "role": "chair"}],
+        [{"name": f"Speaker {n}"} for n in range(25)],
+        [{"id": "spk_1a2b3c4d", "name": "A"}, {"id": "spk_1a2b3c4d", "name": "B"}],
+    ]
+    for speakers in bad_directories:
+        with pytest.raises(HTTPError) as err:
+            _request(http, "/api/speakers/dossier", {"session_id": session_id, "speakers": speakers})
+        assert err.value.code == 400, speakers[:1]
+    # 未知字段忽略
+    saved = _request(http, "/api/speakers/dossier", {
+        "session_id": session_id,
+        "speakers": [{"name": "Only Name", "unknown_field": "ignored"}],
+    })
+    assert saved["ok"] is True
+    assert "unknown_field" not in saved["speakers"][0]
 
 
+def test_http_speaker_routes_accept_bodies_beyond_16kb(cfg, dashboard):
+    _, http = dashboard
+    created = _request(http, "/api/meetings/create", {"title": "大简介会议"})
+    session_id = created["session_id"]
+    directory = [{"name": f"Speaker {n}", "notes": "n" * 1900} for n in range(24)]
+    directory_body = {"session_id": session_id, "speakers": directory}
+    assert len(json.dumps(directory_body).encode("utf-8")) > 16384
+    saved = _request(http, "/api/speakers/dossier", directory_body)
+    assert saved["ok"] is True and len(saved["speakers"]) == 24
+
+    speaker_id = saved["speakers"][0]["id"]
+    bio = "## 公开简介\n" + "正" * 9000  # 约 27KB UTF-8，字符数仍 < 20000
+    profile_body = {"session_id": session_id, "speaker_id": speaker_id, "bio_md": bio, "sources": []}
+    assert len(json.dumps(profile_body).encode("utf-8")) > 16384
+    profile = _request(http, "/api/speakers/profile", profile_body)
+    assert profile["ok"] is True
+    assert profile["speaker"]["id"] == speaker_id
+    assert profile["speaker"]["profile"]["bio_md"] == bio
+    assert profile["speaker"]["profile"]["status"] == "draft"
 
 
+def test_http_speaker_routes_body_limit_is_one_megabyte(cfg, dashboard):
+    """/api/speakers/* 的 body 上限放宽到 1,000,000 字节，但仍是有上限的。"""
+    _, http = dashboard
+    created = _request(http, "/api/meetings/create", {"title": "body 上限会议"})
+    session_id = created["session_id"]
+    saved = _request(http, "/api/speakers/dossier", {
+        "session_id": session_id, "speakers": [{"name": "Xingda Xie"}],
+    })
+    speaker_id = saved["speakers"][0]["id"]
+    base = {"session_id": session_id, "speaker_id": speaker_id, "bio_md": "## 简介\n短文", "sources": []}
+    under = {**base, "padding": "x" * 900_000}
+    assert 900_000 < len(json.dumps(under).encode("utf-8")) < 1_000_000
+    assert _request(http, "/api/speakers/profile", under)["ok"] is True
+    over = {**base, "padding": "x" * 1_100_000}
+    assert len(json.dumps(over).encode("utf-8")) > 1_000_000
+    with pytest.raises(HTTPError) as err:
+        _request(http, "/api/speakers/profile", over)
+    assert err.value.code == 400
 
 
+def test_http_speaker_profile_requires_a_known_speaker(cfg, dashboard):
+    _, http = dashboard
+    created = _request(http, "/api/meetings/create", {"title": "简介会议"})
+    session_id = created["session_id"]
+    saved = _request(http, "/api/speakers/dossier", {
+        "session_id": session_id, "speakers": [{"name": "Xingda Xie"}],
+    })
+    speaker_id = saved["speakers"][0]["id"]
+    result = _request(http, "/api/speakers/profile", {
+        "session_id": session_id, "speaker_id": speaker_id,
+        "bio_md": "## 公开简介\n人工编辑的简介。", "sources": [],
+        "status": "manual", "generated_by": "manual",
+    })
+    assert result["ok"] is True
+    assert result["speaker"]["profile"]["status"] == "manual"
+    assert result["speaker"]["profile"]["generated_by"] == "manual"
+    assert result["speaker"]["profile"]["saved_utc"]
+
+    with pytest.raises(HTTPError) as err:
+        _request(http, "/api/speakers/profile", {
+            "session_id": session_id, "speaker_id": "spk_00000000", "bio_md": "x",
+        })
+    assert err.value.code == 400
+    with pytest.raises(HTTPError) as err:
+        _request(http, "/api/speakers/profile", {
+            "session_id": session_id, "speaker_id": speaker_id, "bio_md": "",
+        })
+    assert err.value.code == 400
 
 
 def test_http_start_reuses_the_planned_meeting(cfg, dashboard, monkeypatch):
@@ -600,6 +785,27 @@ def test_http_start_with_session_id_refuses_a_second_recording(cfg, dashboard, m
     assert err.value.code == 400
 
 
+def test_http_pre_meeting_routes_require_the_token(cfg, dashboard):
+    _, http = dashboard
+    posts = [
+        ("/api/meetings/create", {"title": "x"}),
+        ("/api/meetings/update", {"session_id": "sess_x", "title": "x"}),
+        ("/api/speakers/dossier", {"session_id": "sess_x", "speakers": []}),
+        ("/api/speakers/profile", {"session_id": "sess_x", "speaker_id": "spk_1a2b3c4d", "bio_md": "x"}),
+    ]
+    for route, payload in posts:
+        with pytest.raises(HTTPError) as err:
+            build_opener(ProxyHandler({})).open(Request(
+                http["origin"] + route,
+                data=json.dumps(payload).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+            ))
+        assert err.value.code == 403, route
+    with pytest.raises(HTTPError) as err:
+        build_opener(ProxyHandler({})).open(
+            Request(http["origin"] + "/api/speakers/dossier?session_id=sess_x")
+        )
+    assert err.value.code == 403
 
 
 def test_http_info_orders_sessions_by_meeting_time(cfg, dashboard, monkeypatch):
@@ -638,7 +844,7 @@ def test_http_info_orders_sessions_by_meeting_time(cfg, dashboard, monkeypatch):
     assert by_id[early["session_id"]]["meeting_time"] == "2026-11-02T14:00"
     assert by_id[early["session_id"]]["meeting_time_source"] == "scheduled"
     assert by_id[planless["session_id"]]["meeting_time_source"] == "created"
-    assert "speaker_count" not in by_id[early["session_id"]]
+    assert by_id[early["session_id"]]["speaker_count"] == 0
 
 
 # ======================================================================
@@ -723,8 +929,57 @@ def test_cli_start_with_session_id_reuses_the_planned_meeting(capsys, tmp_path, 
 # ======================================================================
 # MCP
 # ======================================================================
+def test_mcp_exposes_the_pre_meeting_tools(cfg):
+    from scientific_conference.mcp_server import build_server
+
+    server = build_server(cfg)
+    tools = {tool.name: tool for tool in asyncio.run(server.list_tools())}
+    for name in (
+        "conference.create_meeting",
+        "conference.list_speaker_dossiers",
+        "conference.save_speaker_dossier",
+    ):
+        assert name in tools, sorted(tools)
+    create_params = tools["conference.create_meeting"].input_schema["properties"]
+    for key in ("title", "agenda", "presenter", "report_title", "scheduled_for", "location"):
+        assert key in create_params
+    assert "session_id" in tools["conference.start"].input_schema["properties"]
 
 
+def test_mcp_create_meeting_and_speaker_dossier_roundtrip(cfg, monkeypatch):
+    from scientific_conference.mcp_server import build_server
+
+    monkeypatch.setattr(
+        service, "spawn_service", lambda *a, **k: pytest.fail("MCP create_meeting 不得启动录音")
+    )
+    server = build_server(cfg)
+    created = call_tool(server, "conference.create_meeting", {
+        "title": "MCP 筹备会议", "scheduled_for": "2026-11-02T14:00", "location": "Room A",
+    })
+    assert created["ok"] is True
+    session_id = created["session_id"]
+    assert created["state"] == STATE_PLANNED
+
+    saved = call_tool(server, "conference.save_speaker_dossier", {
+        "session_id": session_id, "name": "Xingda Xie",
+        "affiliation": "SIOC", "homepage": "https://example.edu/group",
+        "bio_markdown": "## 公开简介\n研究方向：有机合成。",
+        "sources": [{"title": "课题组主页", "url": "https://example.edu/group"}],
+    })
+    assert saved["ok"] is True
+    assert saved["speaker"]["name"] == "Xingda Xie"
+    assert saved["speaker"]["profile"]["bio_md"].startswith("## 公开简介")
+
+    listed = call_tool(server, "conference.list_speaker_dossiers", {"session_id": session_id})
+    assert listed["ok"] is True
+    assert [item["id"] for item in listed["speakers"]] == [saved["speaker"]["id"]]
+
+    entry = {item["session_id"]: item for item in service.list_sessions(cfg)}[session_id]
+    assert entry["title"] == "MCP 筹备会议"  # 元数据默认值不得覆盖标题
+    assert entry["state"] == STATE_PLANNED
+
+    failed = call_tool(server, "conference.list_speaker_dossiers", {"session_id": "sess_missing"})
+    assert failed["ok"] is False and "error" in failed
 
 
 def test_mcp_start_reuses_a_planned_session(cfg, monkeypatch):

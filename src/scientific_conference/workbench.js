@@ -294,6 +294,11 @@ function renderParagraphTranscript(d,pages){
   const box=$('transcript'),{source,target}=transcriptLanguages(d);
   box.classList.add('is-bilingual');
   if($('transcript-language-labels')){$('transcript-language-labels').hidden=false;$('transcript-source-label').textContent=(source==='zh'?'中文':'English')+' · 原文';$('transcript-target-label').textContent=(target==='zh'?'中文':'English')+' · 译文';}
+  const mixed=pages.some(page=>languageOfText(page.text,source)!==source);
+  if(mixed&&$('transcript-language-labels')){
+    $('transcript-source-label').textContent='原文';
+    $('transcript-target-label').textContent='中英对照译文';
+  }
   const signature=JSON.stringify([pages,source,target,d.workspace&&d.workspace.revision]);
   if(signature===lastTranscript)return;lastTranscript=signature;
   paragraphByKey=new Map(pages.map(page=>[page.id,page]));
@@ -321,7 +326,8 @@ function renderParagraphTranscript(d,pages){
     pill.ondblclick=event=>{event.preventDefault();if(d.workspace&&window.WorkspaceEditing)window.WorkspaceEditing.rename(pill,page.speaker_id);else beginSpeakerRename(pill,page.speaker_id);};
     meta.append(pill);
     const row=document.createElement('div');row.className='paragraph-row';
-    row.append(paragraphBox(page,'text',source,page.text),paragraphBox(page,'translation',target,page.translation));
+    const spoken=languageOfText(page.text,source);
+    row.append(paragraphBox(page,'text',spoken,page.text),paragraphBox(page,'translation',spoken==='zh'?'en':'zh',page.translation));
     el.replaceChildren(meta,row);
     return el;
   });
@@ -482,11 +488,20 @@ function updateMeetingMetadata(d){
   $('save-metadata').disabled=metadataSaving||!sid;
   if(!metadataDirty)$('metadata-status').textContent=d.metadata_inferred?'按原始名称识别，可修改；缺失题目为 none':'报告信息已保存';
 }
-for(const id of ['presenter','title'])$(id).addEventListener('input',()=>{metadataDirty=true;$('metadata-status').textContent=sid?'修改后点击保存':'开始录音时保存';});
+for(const id of ['presenter','title'])$(id).addEventListener('input',()=>{metadataDirty=true;$('save-metadata').disabled=metadataSaving||!sid;$('metadata-status').textContent=sid?'有未保存修改':'未选择会议，开始录音时保存';});
 $('save-metadata').onclick=async()=>{
   if(!sid||metadataSaving)return;const session=sid,presenter=$('presenter').value,report_title=$('title').value;metadataSaving=true;$('save-metadata').disabled=true;
-  try{await api('/api/meeting/metadata',{session_id:session,presenter,report_title});
-    if(sid===session){if($('presenter').value===presenter&&$('title').value===report_title)metadataDirty=false;$('metadata-status').textContent='已保存';await info();await refresh();}
+  $('metadata-status').textContent='保存中…';
+  try{
+    const saved=await api('/api/meeting/metadata',{session_id:session,presenter,report_title});
+    if(saved.session_id!==session||saved.presenter!==(presenter.trim()||'none')||saved.report_title!==(report_title.trim()||'none'))throw Error('保存结果与输入不一致，请重试。');
+    if(sid===session){
+      snapshotGeneration++;
+      metadataDirty=$('presenter').value!==presenter||$('title').value!==report_title;
+      $('metadata-status').textContent=metadataDirty?'有新修改，需再次保存':'已保存';
+      const row=historySessions.get(session);if(row)Object.assign(row,{presenter:saved.presenter,report_title:saved.report_title});
+      info().catch(e=>error('报告已保存，刷新列表失败：'+e.message));
+    }
   }catch(e){if(sid===session)$('metadata-status').textContent=e.message;}
   finally{metadataSaving=false;$('save-metadata').disabled=!sid;}
 };
@@ -541,6 +556,28 @@ $('save-metadata').onclick=async()=>{
   function installRail() {
     const toggle = $('history-toggle');
     if (!toggle) return;
+    const sidebar = $('history-sidebar');
+    const toolbar = toggle.parentElement;
+    if (sidebar && toolbar && window.matchMedia) {
+      const narrow = window.matchMedia('(max-width: 760px)');
+      const placeToggle = () => {
+        const expanded = toggle.getAttribute('aria-expanded') === 'true';
+        const overlay = expanded && narrow.matches && document.body.classList.contains('is-embedded');
+        const parent = overlay ? sidebar : toolbar;
+        if (toggle.parentElement !== parent) {
+          const focused = document.activeElement === toggle;
+          parent.prepend(toggle);
+          if (focused) toggle.focus({preventScroll:true});
+        }
+        const label = expanded ? '收起会议历史' : '展开会议历史';
+        toggle.setAttribute('aria-label', label);
+        toggle.title = label;
+      };
+      new MutationObserver(placeToggle).observe(toggle, {attributes:true, attributeFilter:['aria-expanded']});
+      new MutationObserver(placeToggle).observe(document.body, {attributes:true, attributeFilter:['class']});
+      narrow.addEventListener('change', placeToggle);
+      placeToggle();
+    }
     if (typeof window.setHistoryOpen === 'function') window.setHistoryOpen(readRail());
     toggle.addEventListener('click', () => writeRail(document.body.classList.contains('history-open')));
     window.addEventListener('conference:selection', () => {

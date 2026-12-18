@@ -12,6 +12,8 @@ import os
 import sys
 from pathlib import Path
 import tarfile
+import urllib.parse
+import urllib.request
 import uuid
 import yaml
 
@@ -43,6 +45,14 @@ def backup(path,state_dir,label):
     if path.is_file():
         target=state_dir/'backups'/(label+'-'+uuid.uuid4().hex+'.bin')
         atomic_write(target,path.read_bytes())
+        return target
+    return None
+
+def backup_package(destination,manifest,state_dir):
+    bundle=state_dir/'backups'/('package-'+uuid.uuid4().hex[:12])
+    for name in [*manifest['files'],MANIFEST]:
+        atomic_write(bundle/name,(destination/name).read_bytes())
+    return bundle
 
 def inventory(source):
     if source.is_symlink() or source.is_junction() or not source.is_dir():raise ValueError('Plugin source is unavailable')
@@ -89,7 +99,7 @@ def contains_id(value):
     if isinstance(value,list):return any(contains_id(x) for x in value)
     return False
 
-def overlay_parts(raw,manifest):
+def overlay_slice(raw):
     parse_patch(raw)
     if b'dsh-meetings managed' not in raw:
         if contains_id(parse_patch(raw)):raise ValueError('Foreign dsh-meetings registration exists')
@@ -101,9 +111,14 @@ def overlay_parts(raw,manifest):
     # exactly that LF restores even an original file without a final newline.
     if start==0 or raw[start-1:start]!=b'\n' or end<start:raise ValueError('Foreign Meetings marker boundary')
     start-=1;block=raw[start:end]
-    if not manifest or manifest.get('overlay_sha256')!=digest(block):raise ValueError('Managed Meetings block changed or has no ownership manifest')
     before,after=raw[:start],raw[end:]
     if contains_id(parse_patch(before+after)):raise ValueError('Duplicate Meetings registration exists')
+    return before,block,after
+
+def overlay_parts(raw,manifest):
+    before,block,after=overlay_slice(raw)
+    if block and (not manifest or manifest.get('overlay_sha256')!=digest(block)):
+        raise ValueError('Managed Meetings block changed or has no ownership manifest')
     return before,block,after
 
 def options(home,destination,source,project_root,python,config,state_dir,app_root):
@@ -118,10 +133,90 @@ def options(home,destination,source,project_root,python,config,state_dir,app_roo
     if paths['state_dir'].is_relative_to(paths['home']) or paths['state_dir'].is_relative_to(paths['source']):raise ValueError('Keep backup state outside DSH home and plugin source')
     return paths
 
-def managed_block(paths):
+def managed_block(paths,disabled=False):
     cfg={key:str(paths[value]) for key,value in [('projectRoot','project_root'),('python','python'),('configPath','config'),('stateDir','state_dir'),('appRoot','app_root')]}
-    rows=[{'insert':[{'id':'dsh-meetings','name':(paths['destination']/'lib/index.js').as_uri(),'config':cfg}]}]
+    row={'id':'dsh-meetings','name':(paths['destination']/'lib/index.js').as_uri(),'config':cfg}
+    if disabled:row['disabled']=True
+    rows=[{'insert':[row]}]
     return b'\n'+BEGIN+yaml.safe_dump(rows,allow_unicode=True,sort_keys=False).encode('utf8')+END
+
+def registration(block):
+    found=[]
+    def visit(value):
+        if isinstance(value,dict):
+            if value.get('id')=='dsh-meetings':found.append(value)
+            for child in value.values():visit(child)
+        elif isinstance(value,list):
+            for child in value:visit(child)
+    visit(parse_patch(block))
+    if len(found)!=1:raise ValueError('Managed Meetings block must contain one registration')
+    row=found[0];parsed=urllib.parse.urlparse(str(row.get('name','')))
+    if parsed.scheme!='file' or parsed.netloc or parsed.query or parsed.fragment:
+        raise ValueError('Managed Meetings registration must use a local file URL')
+    destination=Path(urllib.request.url2pathname(parsed.path)).resolve().parent.parent
+    return row,destination
+
+def stage(*,home,destination,source,project_root,python,config,state_dir,app_root,**_):
+    paths=options(home,destination,source,project_root,python,config,state_dir,app_root)
+    dest=paths['destination'];overlay=paths['home']/'cordis.patch.yml'
+    raw=overlay.read_bytes() if overlay.exists() else b''
+    _,block,_=overlay_slice(raw)
+    if not block:raise ValueError('An active Meetings installation is required before staging')
+    _,current=registration(block)
+    if current==dest:raise ValueError('Versioned staging requires a new destination')
+    current_manifest=manifest_at(current)
+    if not current_manifest or current_manifest.get('overlay_sha256')!=digest(block):
+        raise ValueError('Current Meetings installation failed ownership validation')
+    files,version=inventory(paths['source']);disabled=managed_block(paths,True)
+    manifest={'owner':OWNER,'version':version,'files':{k:digest(v) for k,v in sorted(files.items())},'overlay_sha256':digest(disabled),'overlay_created':current_manifest.get('overlay_created',False)}
+    old=manifest_at(dest)
+    if old:
+        if old!=manifest:raise ValueError('Staged destination belongs to a different source; choose a new versioned path')
+    else:
+        for name,data in files.items():atomic_write(dest/name,data)
+        atomic_write(dest/MANIFEST,encode(manifest))
+    return {'staged':True,'version':version,'destination':str(dest),'active_destination':str(current),'file_count':len(files)}
+
+def deactivate(*,home,destination,source,project_root,python,config,state_dir,app_root,**_):
+    paths=options(home,destination,source,project_root,python,config,state_dir,app_root)
+    dest=paths['destination'];overlay=paths['home']/'cordis.patch.yml'
+    old=manifest_at(dest);raw=overlay.read_bytes() if overlay.exists() else b''
+    before,block,after=overlay_parts(raw,old)
+    if not block:raise ValueError('Meetings is not registered at this destination')
+    row,current=registration(block)
+    if current!=dest:raise ValueError('Meetings registration points to another destination')
+    if row.get('disabled') is True:return status(**paths)
+    disabled=managed_block(paths,True);replacement=before+disabled+after
+    parse_patch(replacement)
+    overlay_backup=backup(overlay,paths['state_dir'],'overlay-disabled')
+    package_backup=backup_package(dest,old,paths['state_dir'])
+    backup(dest/MANIFEST,paths['state_dir'],'manifest-disabled')
+    updated=dict(old);updated['overlay_sha256']=digest(disabled)
+    atomic_write(overlay,replacement);atomic_write(dest/MANIFEST,encode(updated))
+    result=status(**paths);result.update(package_backup=str(package_backup),overlay_backup=str(overlay_backup))
+    return result
+
+def activate(*,home,destination,source,project_root,python,config,state_dir,app_root,**_):
+    paths=options(home,destination,source,project_root,python,config,state_dir,app_root)
+    dest=paths['destination'];overlay=paths['home']/'cordis.patch.yml'
+    new=manifest_at(dest);raw=overlay.read_bytes() if overlay.exists() else b''
+    before,block,after=overlay_slice(raw)
+    if not block:raise ValueError('A disabled Meetings registration is required before activation')
+    row,current=registration(block)
+    if current==dest:raise ValueError('Destination is already the registered Meetings package')
+    old=manifest_at(current)
+    overlay_parts(raw,old)
+    if row.get('disabled') is not True:raise ValueError('Disable and unload the current Meetings package before activation')
+    disabled=managed_block(paths,True)
+    if not new or new.get('overlay_sha256')!=digest(disabled):raise ValueError('Staged package does not match its disabled registration')
+    enabled=managed_block(paths);replacement=before+enabled+after
+    parse_patch(replacement)
+    overlay_backup=backup(overlay,paths['state_dir'],'overlay-activated')
+    backup(dest/MANIFEST,paths['state_dir'],'manifest-activated')
+    updated=dict(new);updated['overlay_sha256']=digest(enabled)
+    atomic_write(overlay,replacement);atomic_write(dest/MANIFEST,encode(updated))
+    result=status(**paths);result['overlay_backup']=str(overlay_backup)
+    return result
 
 def install(*,home,destination,source,project_root,python,config,state_dir,app_root,**_):
     paths=options(home,destination,source,project_root,python,config,state_dir,app_root)
@@ -186,7 +281,7 @@ def pack(*,source,archive,**_):
 
 def parser():
     p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument('command',choices=['install','uninstall','status','pack'])
+    p.add_argument('command',choices=['install','uninstall','stage','deactivate','activate','status','pack'])
     state = default_install_root()
     local_config = ROOT / 'config' / 'local.yaml'
     programs = Path(os.environ.get('LOCALAPPDATA', Path.home() / 'AppData' / 'Local')) / 'Programs'
@@ -203,14 +298,16 @@ def parser():
     }
     for key,value in defaults.items():p.add_argument('--'+key,type=Path,default=value)
     return p
-
 def main(argv=None):
     args=vars(parser().parse_args(argv));command=args.pop('command')
     try:
-        result={'install':install,'uninstall':uninstall,'status':status,'pack':pack}[command](**args)
+        result={'install':install,'uninstall':uninstall,'stage':stage,'deactivate':deactivate,'activate':activate,'status':status,'pack':pack}[command](**args)
         print(json.dumps(result,ensure_ascii=False));return 0
     except (OSError,ValueError) as exc:
         # Validation messages contain no overlay/config content or secrets.
         print(json.dumps({'ok':False,'error':str(exc) if isinstance(exc,ValueError) else 'Filesystem operation failed; inspect preserved backups'},ensure_ascii=False));return 1
 
 if __name__=='__main__':raise SystemExit(main())
+
+
+

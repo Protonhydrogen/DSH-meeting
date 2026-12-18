@@ -26,7 +26,7 @@
       <details id="asr-options" class="record-options">
         <summary>模型设置</summary>
         <div id="whisper-settings"><input id="whisper-word-times" name="word_timestamps" type="checkbox" checked><label for="whisper-word-times">解码时估计词级时间戳</label></div>
-        <div id="qwen-settings" hidden><div class="record-setting"><label for="qwen-language">Qwen 识别语言</label><select id="qwen-language" name="qwen_language"><option value="inherit">跟随会议语言</option><option value="auto">自动识别</option><option value="zh">中文</option><option value="en">英文</option></select></div><div class="record-setting"><label for="qwen-chunk">流式推理块（秒）</label><input id="qwen-chunk" name="qwen_chunk_seconds" type="number" min="0.5" max="4" step="any" value="2" required></div></div>
+        <div id="qwen-settings" hidden><div class="record-setting"><label for="qwen-language">Qwen 识别语言</label><select id="qwen-language" name="qwen_language"><option value="inherit">跟随会议语言</option><option value="auto">自动识别</option><option value="zh">中文</option><option value="en">英文</option></select></div><div class="record-setting"><label for="qwen-chunk">流式推理块（秒）</label><input id="qwen-chunk" name="qwen_chunk_seconds" type="number" min="0.5" max="4" step="any" value="1" required></div></div>
       </details>
       <p id="asr-status" class="hint record-hint" role="status"></p><p id="capture-hint" class="hint record-hint" hidden>系统声音采集 Windows 默认播放设备。戴耳机时，请让会议软件通过该耳机播放。</p>
     </div>
@@ -88,7 +88,7 @@
 <div id="summary-pane" role="tabpanel" aria-labelledby="summary-tab" hidden><section class="panel"><div class="panel-head"><h2>科研总结</h2><div><span class="hint" id="queue">等待发言</span> <button id="summary-overview">生成总体总结</button> <button id="summary-retry">补做纠错与总结</button></div></div><div class="summary-interval"><label for="summary-interval">总结间隔（秒）</label> <input id="summary-interval" type="number" min="10" max="300" step="1" value="30"><button id="save-summary-interval">应用</button><span id="summary-interval-status" class="hint" role="status">默认 30 秒 · 可设 10–300 秒</span></div><div id="notes" class="stream" aria-live="polite"><div class="empty">每轮结束后自动整理科研内容。<br>长发言约每 30 秒更新临时笔记。</div></div></section></div>
 <section id="native-summary-pane" class="analysis-pane" role="tabpanel" aria-labelledby="summary-tab" hidden>
   <div class="analysis-toolbar">
-    <div class="record-setting"><label for="summary-template-kind">纪要模板</label><select id="summary-template-kind"><option value="academic_archive">学术报告</option><option value="discussion">常规讨论</option></select></div>
+    <div class="record-setting"><label for="summary-template-kind">纪要模板</label><select id="summary-template-kind"><option value="auto">自动选择 · 图文纪要</option><option value="academic_archive">学术 · 图文纪要</option><option value="discussion">常规 · 图文纪要</option></select></div>
     <details class="template-settings"><summary>编辑模板结构</summary><textarea id="summary-template" aria-label="纪要模板结构" maxlength="9000"></textarea></details>
     <button id="native-generate" class="primary">按模板生成纪要</button>
     <button id="native-edit" disabled>编辑纪要</button><button id="native-save" hidden>保存纪要</button><button id="native-cancel" hidden>取消</button><button id="native-rebase" hidden>对照最新稿并保留草稿</button><button id="native-download" disabled>导出 Markdown</button>

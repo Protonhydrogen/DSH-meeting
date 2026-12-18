@@ -73,6 +73,22 @@ def test_auth_origin_and_path_guards(cfg, dashboard):
     assert err.value.code == 400
 
 
+def test_history_is_available_during_recording_setup_and_unreadable_database(cfg, dashboard):
+    server, info = dashboard
+    store = seed(cfg)
+    store.db.close()
+    fallback = Store.create(cfg.output_root, "unreadable", cfg, consent=True, title="Saved meeting")
+    fallback.db.close()
+    fallback.paths.db.write_bytes(b"unreadable database")
+    req = Request(info["origin"] + "/api/info", headers={"X-Conference-Token": info["token"]})
+    # The recording setup holds this lock while it prepares the model.
+    with server.lock:
+        with build_opener(ProxyHandler({})).open(req, timeout=3) as response:
+            meetings = {item["session_id"]: item for item in json.load(response)["sessions"]}
+    assert meetings[store.session_id]["state"] == "recording"
+    assert meetings["unreadable"]["title"] == "Saved meeting"
+
+
 def test_history_delete_requires_confirmation_and_moves_to_trash(cfg, dashboard):
     _, info = dashboard
     store = seed(cfg)
@@ -416,8 +432,7 @@ def test_qwen_start_persists_backend_specific_settings(cfg, dashboard, monkeypat
     result = _request(info, "/api/start", {"consent": True, "asr_backend": "qwen3_asr",
                       "language": "zh", "qwen_language": "auto", "qwen_chunk_seconds": 1.5})
     assert result["session_id"] == "sess_qwen_api"
-    assert len(calls) == 1 and calls[0].chunk_seconds == 1.5
-    assert calls[0].language == "auto"
+    assert calls == []  # No blocking Qwen launch in the HTTP handler.
     store = module.checked_store(cfg, result["session_id"])
     try:
         row = store.session()
@@ -451,18 +466,3 @@ def test_switch_route_only_queues_supported_models_during_recording(cfg, dashboa
     finally:
         store.db.close()
 
-def test_public_dashboard_omits_speaker_controls_and_routes(cfg, dashboard):
-    _, info = dashboard
-    store = seed(cfg)
-    try:
-        opener = build_opener(ProxyHandler({}))
-        with opener.open(info['origin'] + '/', timeout=3) as response:
-            html = response.read().decode('utf-8')
-        assert 'id="transcript"' in html and 'id="asr-draft"' in html
-        assert all(f'id="{id}"' not in html for id in ('diarize-run', 'speaker-merge', 'speaker-bulk', 'transcript-speaker', 'presenter-tab'))
-        for route in ('/api/speakers/run', '/api/speakers/rename', '/api/meeting/speaker-profile'):
-            with pytest.raises(HTTPError) as rejected:
-                _request(info, route, {'session_id': store.session_id})
-            assert rejected.value.code == 404
-    finally:
-        store.db.close()

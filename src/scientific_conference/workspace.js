@@ -15,7 +15,51 @@
  function store(key,value){try{localStorage.setItem(key,value);}catch{}}
  function noteHead(){return snapshot?.notes?.filter(n=>n.mode==='session'&&n.agent==='dsh_native').sort((a,b)=>b.updated_utc.localeCompare(a.updated_utc))[0]?.note_id||null;}
  const images=()=>typeof notebooks!=='undefined'&&snapshot?notebooks.get(snapshot.session_id)?.imageUrls||{}:{};
- function paint(id,text){const target=$(id);if(!target)return;const key=String(text||'')+'\0'+Object.values(images()).join('|');if(target.dataset.rendered===key)return;target.dataset.rendered=key;if(renderer)target.innerHTML=renderer.render(text||'',{images:images()});else target.textContent=text||'';}
+ // Decorate only trusted renderer nodes. Markdown remains the editable source.
+ function layoutMinutes(target){
+  const nodes=Array.from(target.children||[]);
+  if(!nodes.some(n=>n.tagName==='H2'&&/^(核心结论|Key conclusions|Key takeaways)$/i.test(n.textContent.trim())))return;
+  let section=null,grid=null,card=null,detail=false;
+  for(const node of nodes){
+   if(node.tagName==='H2'){
+    const title=node.textContent.trim();
+    detail=detail||/^(详细纪要|详细记录|Detailed minutes|Detailed notes)/i.test(title);
+    section=element('section');section.className='minutes-block '+(detail?'minutes-detail':/核心结论|key conclusions|key takeaways/i.test(title)?'minutes-key':/待办|action items/i.test(title)?'minutes-tasks':/问答|Q&A/i.test(title)?'minutes-qa':'minutes-topic');
+    target.append(section);section.append(node);grid=card=null;continue;
+   }
+   if(!section)continue;
+   if(!detail&&node.tagName==='H3'&&section.classList.contains('minutes-topic')){
+    if(!grid){grid=element('div');grid.className='minutes-grid';section.append(grid);}
+    card=element('article');card.className='minutes-tile';grid.append(card);
+   }
+   (card||section).append(node);
+   for(const img of node.querySelectorAll('img[alt]')){
+    img.tabIndex=0;img.setAttribute('role','button');
+    img.onclick=()=>{$('slide-full').src=img.src;$('slide-full').alt=img.alt;$('slide-dialog').showModal();};
+    img.onkeydown=e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();img.click();}};
+    if(img.alt){const caption=element('span',img.alt);caption.className='minutes-caption';img.after(caption);}
+   }
+   if(section.classList.contains('minutes-tasks'))for(const li of node.querySelectorAll('li')){
+    if(li.firstChild?.nodeType===3)li.firstChild.nodeValue=li.firstChild.nodeValue.replace(/^\[ \]\s*/, '☐ ').replace(/^\[x\]\s*/i,'☑ ');
+   }
+  }
+  const topics=Array.from(target.querySelectorAll('.minutes-topic'));
+  const key=target.querySelector('.minutes-key');
+  if(key&&topics.length>1){
+   const nav=element('nav'),english=key.querySelector('h2').textContent.trim().toLowerCase().startsWith('key');
+   const name=english?'Meeting map':'议题导览';
+   nav.className='minutes-map';nav.setAttribute('aria-label',name);
+   nav.append(element('strong',name));
+   const branches=element('div');nav.append(branches);
+   for(const block of topics){
+    const button=element('button',block.querySelector('h2').textContent.trim());
+    button.type='button';button.onclick=()=>{block.tabIndex=-1;block.focus({preventScroll:true});block.scrollIntoView({block:'start'});};
+    branches.append(button);
+   }
+   key.after(nav);
+  }
+ }
+ function paint(id,text){const target=$(id);if(!target)return;const key=String(text||'')+'\0'+Object.values(images()).join('|');if(target.dataset.rendered===key)return;target.dataset.rendered=key;if(renderer){target.innerHTML=renderer.render(text||'',{images:images()});if(id==='native-report')layoutMinutes(target);}else target.textContent=text||'';}
  function summary(){return report?.run?.kind==='summary'&&['starting','running','saving','cancelling','verifying'].includes(report.run.state)?report.run:report?.analyses?.summary||(report?.run?.kind==='summary'?report.run:null);}
  function summaryDocument(){
   const run=summary();
@@ -36,16 +80,20 @@
  setMeetingTab=summary=>setView(summary?'summary':'transcript');
  for(const [name,id] of views){$(id).onclick=()=>setView(name);$(id).onkeydown=event=>{if(event.isComposing||!['ArrowLeft','ArrowRight','Home','End'].includes(event.key))return;event.preventDefault();const index=views.findIndex(row=>row[0]===name),at=event.key==='Home'?0:event.key==='End'?views.length-1:(index+(event.key==='ArrowRight'?1:-1)+views.length)%views.length;setView(views[at][0]);$(views[at][1]).focus();$(views[at][1]).scrollIntoView?.({block:'nearest',inline:'nearest',container:'nearest'});};}
  const templateSelector=$('summary-template-kind');
- const templateKind=()=>templateSelector.value==='discussion'?'discussion':'academic_archive';
+ const templateKind=()=>['discussion','auto'].includes(templateSelector.value)?templateSelector.value:'academic_archive';
  const templateLanguage=()=>snapshot?.language==='en'?'en':'zh';
- const templateKey=()=>`conference-summary-template:${templateKind()}${templateLanguage()==='en'?':en':''}`;
+ const templateKey=()=>`conference-summary-graphic-v3:${templateKind()}${templateLanguage()==='en'?':en':''}`;
  function loadTemplate(){
   const language=templateLanguage();
-  const structure=templateKind()==='discussion'?window.ScientificDiscussionTemplate[language]:(language==='en'?englishTemplate:defaultTemplate);
-  $('summary-template').value=stored(templateKey(),structure);
+  const common="先根据整场发言的主要目的与实际内容选择模板。以研究问题、方法、实验数据、论文结果和科学讨论为主体用学术；培训演示、项目协调、部署、管理和决策为主体用常规。不要因出现科研术语或高校名称就判断为学术。混合会议按主要目的选一种，另一部分放入专题。手动指定优先。学术卡片突出研究问题、方法与对照、关键数据、证据局限和下一步验证，详录保留实际报告人的工作、文献、未发表提示与待核实项。常规卡片突出场景、方案、限制、决策与执行分工。\n默认生成图文会议纪要，按以下 Markdown 层级输出，正文使用会议指定语言，不写代码围栏。只用本场材料，不虚构发言人、行动、数据或图片。未识别的发言人不猜测身份。\n# 实际会议标题\n发言人：仅列已知身份或稳定的发言标签\n主题摘要：开头直说谁在向谁介绍什么、为什么、怎样做。宣讲示范写产品全名和实际操作顺序。以原始发言为准，不承袭旧稿的分类和措辞。\n## 核心结论\n- 每项写出结论、适用条件和影响，区分建议与决定。\n## 用实际议题命名的章节\n### 具体子主题\n- 每张卡片用二至四条短句提炼关键事实、约束和解决办法；每章按实际内容安排一至三张卡片，可有多个章节。\n## 问答摘要\n| 问题场景 | 核心解答与适用条件 |\n| --- | --- |\n| 按问题归并同类追问 | 保留关键限制，未答或部分回答须标明 |\n## 待办事项\n- [ ] 具体行动、已明确的负责人和期限\n## 详细纪要\n### 一、用实际主题命名\n#### 具体子题\n- **要点** 结合背景、数据、原因、方案和边界展开，避免照抄速览。相关段落下用 ![说明](attachments/实际文件名) 插入本场真实配图，逐张结合画面与发言配图，每张一次。导入时间仅作线索，线上回看前一分钟、线下优先回看前一至五分钟，主题匹配优先，无相关图片就省略。\n### 现场问答详录\n按主题整理提问、答复与追问，保留已知发言人。没有问答或待办时省略对应部分。不要把示例占位文字写入成稿。\n读者版不显示来源编号、时间戳、匿名机器标签、YAML、核查过程或无关板块。标题具体。讲清真实例子和关键步骤，避免保守套话。";
+  const kind=templateKind();
+  const structure=kind==='auto'?common:(common+'\n'+(kind==='discussion'?'本场指定常规模板。详录保留 ## 讨论要点 和 ## 行动项。':'本场指定学术模板。保留研究问题、方法、数据、局限和已核实文献。'));
+  const english='Write illustrated minutes in English. Use # Title, Template, Speakers, Abstract, ## Key conclusions, topic headings with ### cards and bullet points, ## Q&A as a table, ## Action Items, ## Detailed minutes with attributed discussion, figures and limitations. '+(kind==='auto'?'Choose academic for original research or paper presentations, general for training, operations or decisions.':kind==='discussion'?'Use general discussion minutes.':'Use academic minutes. Include methods, evidence, limitations, references and open questions.');
+  $('summary-template').value=stored(templateKey(),language==='en'?english:structure);
  }
- templateSelector.value=stored('conference-summary-template-kind')==='discussion'?'discussion':'academic_archive';
- templateSelector.onchange=()=>{store('conference-summary-template-kind',templateKind());loadTemplate();};
+ const selectionKey=()=> 'conference-summary-layout-v3:'+snapshot?.session_id;
+ templateSelector.value='auto';
+ templateSelector.onchange=()=>{store(selectionKey(),templateKind());loadTemplate();};
  loadTemplate();$('summary-template').oninput=()=>store(templateKey(),$('summary-template').value);
  function emit(type,data){window.dispatchEvent(new CustomEvent('conference:analysis-request',{detail:{type,session_id:snapshot?.session_id,...data}}));}
  // 0.3.5 saves profiles host-side. This fallback keeps older hosts working and
@@ -67,7 +115,8 @@
   for(const kind of ['summary','profile','research']){const current=live?.kind===kind?live:report?.analyses?.[kind];statusNode(kind).textContent=requestError?.kind===kind?requestError.error:pending?.kind===kind?'正在请求 DSH 原生 Agent…':current&&(kind==='summary'||current.state!=='completed')?(labels[current.state]||current.state)+(current.error?' · '+current.error:''):kind==='summary'?'选择会议后，点击上方按钮开始。':'';}
   if(!pending&&requestError?.kind!=='summary'&&!run&&snapshot?.auto_summary){
    if(summaryText())$('native-summary-status').textContent='纪要已保存';
-   else if(snapshot.state==='closed')$('native-summary-status').textContent=snapshot.segments?.length?'录音已结束，正在安排自动生成纪要。':'录音已结束，没有可用于生成纪要的转录。';
+   else if(snapshot.state==='closed')$('native-summary-status').textContent=!snapshot.segments?.length?'录音已结束，没有可用于生成纪要的转录。':
+    snapshot.auto_summary_ready?'已满足自动生成条件，等待 DSH 处理。':'当前会议未进入自动生成队列，可点击“按模板生成纪要”。';
    else if(['starting','recording','draining'].includes(snapshot.state))$('native-summary-status').textContent='录音结束、转录处理完成后将自动生成纪要。';
   }
   if(webQueued&&webQueued.session_id===snapshot?.session_id){const current=snapshot.workspace?.documents?.[webQueued.target];if(current&&(current.revision!==webQueued.revision||current.markdown!==webQueued.markdown))webQueued=null;else statusNode(webQueued.kind).textContent='已交给网页助手；在右侧查看进度与结果。';}
@@ -189,26 +238,7 @@
  function updateFading(node,text){
   if(node.textContent===text)return;
   label(node,text);
-  if(!window.matchMedia('(prefers-reduced-motion: reduce)').matches)node.animate?.([{opacity:.45},{opacity:1}],{duration:180});
- }
- function displayQuantity(text){
-  const digits='零一二三四五六七八九';
-  return text.replace(/(?<![第到至点几数])([零〇一二两三四五六七八九十百千]+)(毫升|微升|毫克|微克|个位点)/gu,(original,num,unit)=>{
-   if(/[五六七八九一二三四两]{2}/u.test(num))return original;
-   let total=0,current=0;
-   for(const char of num){
-    const scale={十:10,百:100,千:1000}[char];
-    if(scale){total+=(current||1)*scale;current=0;}
-    else current=char==='两'?2:Math.max(0,digits.indexOf(char));
-   }
-   return (total+current)+' '+({毫升:'mL',微升:'µL',毫克:'mg',微克:'µg',个位点:'个位点'}[unit]);
-  });
- }
- function historicalLabel(ch){
-  for(const word of ['汇报范围','选择标准','制备说明','用量说明','质控','文库构建','定量','制备流程','编号标注']){
-   if(ch.title.includes(word))return word;
-  }
-  return '要点';
+  if(!window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches)node.animate?.([{opacity:.45},{opacity:1}],{duration:180});
  }
  function shortOverview(raw,chapters){
   const original=String(raw||'').trim();
@@ -216,11 +246,6 @@
   const sentences=(intro.match(/[^。！？!?]+[。！？!?]?/gu)||[]).slice(0,3);
   let text='';
   for(const sentence of sentences){if((text+sentence).length>120)break;text+=sentence;}
-  if(!text&&chapters.length&&chapters[0].id!=='__pending')text='会议讨论了'+chapters[0].title.slice(0,40)+'。';
-  if(text&&sentences.length<2&&chapters.length>1){
-   const next='后续还涉及'+chapters.at(-1).title.slice(0,30)+'。';
-   if((text+next).length<=120)text=text.replace(/[。]?$/,'。')+next;
-  }
   return text;
  }
  function legacyChapters(text){
@@ -234,65 +259,76 @@
   try{const res=await api('/api/live/config',{session_id:session,meetingType:e.target.value});acceptWorkspace(session,res.workspace);refresh();}
   catch(err){$('live-map-status').hidden=false;$('live-map-status').textContent=err.message;}
  };
+ function liveFocus(doc,live,snap){
+  const facts=doc.factsById,all=Object.values(facts);
+  const now=all.reduce((t,f)=>Math.max(t,f.endMs||0),Math.max(snap.live?.clocks?.capture_ms||0,live.through_ms||0,snap.segments?.at(-1)?.end_ms||0));
+  const qa=(doc.qa||[]).filter(p=>facts[p.questionId]).map(p=>({...p,q:facts[p.questionId],a:facts[p.answerId]}))
+    .sort((a,b)=>(b.a||b.q).startMs-(a.a||a.q).startMs);
+  const ended=doc.ended||doc.phase==='finalized'||['closed','failed'].includes(snap.state);
+  const pairs=ended&&doc.qaDigest?.length?doc.qaDigest.map(p=>({q:{text:p.question},a:p.answer?{text:p.answer}:null,resolution:p.resolution})):qa.filter(p=>ended||(p.a||p.q).endMs>now-180000).slice(0,6);
+  const shown=new Set(qa.flatMap(p=>[p.questionId,p.answerId]));
+  const recent=!ended&&snap.state==='recording'?all.filter(f=>f.endMs>now-180000&&!shown.has(f.id))
+    .sort((a,b)=>b.endMs-a.endMs).filter((f,i,list)=>i===list.findIndex(t=>t.text===f.text||f.topic&&f.topic===t.topic)).slice(0,3):[];
+  return {recent,qa:pairs,ended};
+ }
+ function renderFocus(box,doc,live){
+  let area=$('live-focus');
+  if(!area){area=element('section');area.id='live-focus';area.setAttribute('aria-live','polite');}
+  const {recent,qa,ended}=liveFocus(doc,live,snapshot);
+  const overview=$('live-summary-overview').parentElement;
+  const target=$('realtime-actions');
+  if(area.nextElementSibling!==target)target.before(area);
+  area.hidden=!recent.length&&!qa.length;
+  const key=JSON.stringify([snapshot.session_id,recent,qa,ended]);
+  if(area.cache===key){area.hidden=!qa.length;if($('meeting-recent'))$('meeting-recent').hidden=!recent.length;return;}
+  area.cache=key;area.replaceChildren();
+  function line(prefix,f){
+   const row=element('p'),text=element('span',f.text);
+   if(!ended){
+    const time=element('button',f.timestamp);
+    time.type='button';time.className='fact-time';time.onclick=()=>seekMeeting(f.startMs);
+    row.append(time);text.ondblclick=()=>editText(f,'fact','text');
+   }
+   if(prefix)row.append(element('strong',prefix));
+   row.append(text);area.append(row);
+  }
+  let recentBox=$('meeting-recent');
+  if(!recentBox){recentBox=element('section');recentBox.id='meeting-recent';overview.before(recentBox);}
+  recentBox.hidden=!recent.length;recentBox.replaceChildren();
+  if(recent.length){
+   recentBox.append(element('h4','刚刚讨论 · 近 3 分钟'));
+   recent.forEach(f=>{line(f.label?f.label+'　':'',f);recentBox.append(area.lastChild);});
+  }
+  area.hidden=!qa.length;
+  for(const p of qa){
+   if(p===qa[0])area.append(element('h4','Q&A 总结'));
+   line(p.a?'问　':'待确认　',p.q);
+   if(p.a)line(p.resolution==='partial'?'部分答复　':'答　',p.a);
+  }
+ }
  function renderFacts(doc,live){
   const box=$('realtime-chapters'),actions=$('realtime-actions');
   if(summarySession!==snapshot.session_id){
    summarySession=snapshot.session_id;box.replaceChildren();actions.lastElementChild.replaceChildren();
   }
-  const chapters=[...doc.chapters],used=new Set(chapters.flatMap(c=>c.factIds));
-  const fresh=Object.keys(doc.factsById).filter(id=>!used.has(id));
-  if(fresh.length)chapters.push({id:'__pending',title:'正在讨论',status:'active',factIds:fresh});
-  const scroller=box.closest('.live-summary')||box;
-  let scroll=scroller;
-  while(scroll.parentElement&&scroll.scrollHeight<=scroll.clientHeight)scroll=scroll.parentElement;
-  const top=scroll.getBoundingClientRect().top;
-  const anchor=Array.from(box.querySelectorAll('summary,.realtime-fact')).find(n=>n.getBoundingClientRect().bottom>top);
-  const offset=anchor?.getBoundingClientRect().top;
-  updateFading($('live-summary-overview'),shortOverview(doc.overview,chapters)||'会议脉络整理中');
-  $('live-summary-overview').hidden=false;
+  const chapters=doc.chapters.filter(c=>c.brief||c.isUserEdited);
+  const summary=shortOverview(doc.overview,chapters);
+  const overview=$('live-summary-overview');
+  updateFading(overview,summary||(!chapters.length&&!Object.keys(doc.factsById).length?'等待有效发言':''));
+  overview.parentElement.hidden=!overview.textContent;
+  overview.hidden=false;
+  renderFocus(box,doc,live);
   keyed(box,chapters,ch=>{
-   const node=element('details'),head=element('summary'),title=element('span'),list=element('ul'),hint=element('small');
-   node.open=true;node.className='live-outline-card';head.append(title,element('small'));const more=element('button');more.type='button';more.onclick=()=>{node.showDetails=!node.showDetails;node.refreshDetails();};
-   node.append(head,list,more,element("div"),hint);
-   title.ondblclick=e=>{e.preventDefault();if(node.item.id!=='__pending')editText(node.item,'chapter','title');};
+   const node=element('article'),title=element('strong'),digest=element('p');
+   node.className='meeting-takeaway';node.append(title,digest);
+   title.ondblclick=()=>editText(node.item,'chapter','title');
    return node;
   },(node,ch)=>{
-   node.item=ch;label(node.firstChild.firstChild,(chapters.indexOf(ch)+1)+'. '+ch.title);
-   const first=doc.factsById[ch.factIds[0]];label(node.firstChild.lastChild,[ch.startTime||first?.timestamp,ch.status==='finalized'?ch.endTime:null].filter(Boolean).join(' – '));
-   node.dataset.status=ch.status;
-   const renderFacts=(container,ids)=>keyed(container,ids.map(id=>doc.factsById[id]).filter(Boolean),()=>{
-    const row=element('li'),text=element('span'),time=element('button');
-    row.className='realtime-fact';time.className='fact-time';time.type='button';
-    time.onclick=()=>seekMeeting(row.item.startMs);text.ondblclick=()=>editText(row.item,'fact','text');row.append(element('strong'),text,time);return row;
-   },(row,f)=>{row.item=f;label(row.firstChild,(f.label||historicalLabel(ch))+'：');updateFading(row.children[1],f.isUserEdited?f.text:displayQuantity(f.text));label(row.lastChild,'['+f.timestamp+']');});
-   const ids=ch.factIds;
-   const compact=doc.meetingType==='academic' && ch.status==='finalized' && ids.length>3;
-   const picks=compact && ch.highlightIds?.length?ch.highlightIds:ids.slice(0,3);
-   let groups=[...(ch.subgroups||[])];
-   if(!groups.length&&compact&&ids.length>=24){
-    const ordered=[...ids].sort((a,b)=>doc.factsById[a].startMs-doc.factsById[b].startMs);
-    for(let i=0;i<ordered.length;i+=12){
-     const part=ordered.slice(i,i+12);
-     groups.push({title:'发言细节',startTime:doc.factsById[part[0]].timestamp,factIds:part});
-    }
-   }
-   node.refreshDetails=()=>{
-    const grouped=groups.length>0;
-    renderFacts(node.children[1],compact && (!node.showDetails||grouped)?picks:ids);
-    const more=node.children[2];more.hidden=!compact&&!grouped;
-    label(more,node.showDetails?'收起细节':grouped?'按主题查看细节':'展开其余 '+(ids.length-picks.length)+' 条细节');
-    const panel=node.children[3];panel.hidden=!node.showDetails||!grouped;
-    if(!panel.hidden)keyed(panel,groups.map(g=>({...g,id:g.factIds[0]})),()=>{
-     const details=element('details');details.append(element('summary'),element('ul'));return details;
-    },(details,g)=>{
-     label(details.firstChild,g.startTime+' · '+g.title+'（'+g.factIds.length+'）');
-     if(details.open)renderFacts(details.lastChild,g.factIds);
-     details.ontoggle=()=>{if(details.open)renderFacts(details.lastChild,g.factIds);};
-    });
-   };node.refreshDetails();
-   label(node.lastChild,ch===chapters.filter(c=>c.status==='active').at(-1)&&live.enabled&&doc.phase==='live'?'正在根据最新发言实时提炼要点…':'');
+   node.item=ch;
+   label(node.firstChild,ch.title);
+   updateFading(node.lastChild,ch.brief||'');
   });
-  actions.hidden=doc.meetingType!=='general';
+  actions.hidden=doc.meetingType!=='general'||!doc.actionItems?.length;
   keyed(actions.lastElementChild,doc.actionItems||[],()=>{
    const row=element('div'),check=element('input'),task=element('span'),meta=element('small'),time=element('button');
    check.type='checkbox';check.onchange=()=>editSummary({kind:'action',id:row.item.id,completed:check.checked});
@@ -300,7 +336,6 @@
    row.append(check,task,meta,time);return row;
   },(row,a)=>{row.item=a;row.firstChild.checked=!!a.completed;row.firstChild.setAttribute('aria-label',a.task);
    label(row.children[1],a.task);label(row.children[2],'@'+a.owner+' '+(a.deadline||''));label(row.lastChild,a.timestamp);});
-  if(anchor?.isConnected)scroll.scrollTop+=anchor.getBoundingClientRect().top-offset;
  }
  const regenerateFinal=$('regenerate-final');
  regenerateFinal.onclick=async()=>{
@@ -327,7 +362,9 @@
   regenerateFinal.firstChild.textContent=live.regenerating?'重新生成中…':live.regenerateError?'重新生成失败 · 重试':'已定稿';
   regenerateFinal.title=live.regenerateError||'根据已有会议要点重新整理章节与概览';
   $('summary-clock').hidden=finalized;
-  $('overview-label').textContent=doc?.phase==='finalized'?'全文概览':'当前概览';
+  const ended=finalized||doc?.ended||['closed','failed'].includes(snapshot?.state);
+  $('live-summary')?.classList?.toggle('summary-ended',!!ended);
+  $('overview-label').textContent='全局概览';
   $('summary-roles').disabled=!live.enabled;
   $('regenerate-map').hidden=!live.enabled||live.realtime?.phase!=='finalized';
   $('regenerate-map').title=live.auxErrors?.filter(e=>e.kind==='map').at(-1)?.error||'按当前纪要生成会议导图';
@@ -338,11 +375,13 @@
    const links=sources.lastElementChild;links.replaceChildren();
    for(const src of verification.sources){const a=element('a',src.title);a.href=src.url;a.target='_blank';a.rel='noopener noreferrer';links.append(a);}
   }
-  const hasDoc=!!doc&&(Object.keys(doc.factsById).length>0||doc.updatedAt);
+  const hasDoc=!!doc&&(doc.hasContent||doc.chapters.length||Object.keys(doc.factsById).length>0||doc.updatedAt);
+  if(!hasDoc){for(const id of ['live-focus','meeting-recent'])if($(id))$(id).hidden=true;}
   $('realtime-chapters').hidden=!hasDoc;container.hidden=!!hasDoc;
   $('summary-clock').textContent=live.slowSkipped?(live.slowError||'已跳过该场归并 · 待人工复核'):(live.fastError||live.slowError?'重试中 · 已处理 '+(live.processedCount||0)+' 段':doc?.phase==='finalized'?'已定稿':doc?.updatedAt?(live.enabled?'实时提炼中 · ':'已暂停 · ')+'更新于 '+String(Math.floor((live.through_ms||0)/60000)).padStart(2,'0')+':'+String(Math.floor((live.through_ms||0)/1000)%60).padStart(2,'0'):'');
   $('summary-clock').dataset.live=String(!!live.enabled&&doc?.phase!=='finalized');
   if(hasDoc){renderFacts(doc,live);return;}
+  if($('live-summary-overview').parentElement)$('live-summary-overview').parentElement.hidden=false;
   $('realtime-actions').hidden=true;
   const session=snapshot?.session_id||'',summary=snapshot?.workspace?.live?.summary,graph=snapshot?.workspace?.mind_map,composed=window.ScientificWorkbench.composeLiveSections(summary,graph);
   if(session!==liveSummarySession){liveSummarySession=session;liveSummaryRecords=new Map();container.replaceChildren();closeLiveDetail();}
@@ -352,10 +391,10 @@
    composed.items=sections.map(c=>({...c,key:c.id,body:c.body.split(/(?<=[。！？])|\n/u).filter(Boolean).map(line=>'- '+line).join('\n')}));
   }
   const overview=shortOverview(legacy,composed.items)||(composed.items.length?'':'等待定稿内容。开启实时总结后，重要内容会持续补充。');if($('live-summary-overview').textContent!==overview)$('live-summary-overview').textContent=overview;$('live-summary-overview').hidden=!overview;
+  composed.items=composed.items.slice(0,live.academic===false?10:4);
   const wanted=new Set(composed.items.map(item=>item.key));for(const [id,record] of liveSummaryRecords)if(!wanted.has(id)){record.outer.remove();liveSummaryRecords.delete(id);}
   for(const item of composed.items){let record=liveSummaryRecords.get(item.key);if(!record){const outer=element('details'),heading=element('summary'),title=element('span'),bodyWrap=element('div'),body=element('div'),children=element('div');outer.dataset.liveSummaryId=item.section_id||item.key;outer.className='live-outline-card';outer.open=true;title.className='live-outline-title';heading.append(title);bodyWrap.className='live-outline-body';body.className='meeting-markdown';children.className='live-outline-children';bodyWrap.append(body);const facts=element('div');facts.className='live-outline-facts';outer.append(heading,bodyWrap,children,facts);record={outer,heading:title,body,children,facts};liveSummaryRecords.set(item.key,record);}record.item=item;
-   const sources=(item.source_segment_ids||[]).length,factText=sources?sources+' 条来源':'',facts=record.facts;if((facts.dataset.text||'')!==factText){facts.dataset.text=factText;facts.textContent=factText;}
-   if(record.heading.textContent!==item.title)record.heading.textContent=item.title;const body=String(item.body||'');if(record.body.dataset.markdown!==body){record.body.dataset.markdown=body;if(renderer)record.body.innerHTML=renderer.render(body,{images:images()});else record.body.textContent=body;}record.body.hidden=!body;
+   if(record.heading.textContent!==item.title)record.heading.textContent=item.title;const raw=String(item.body||'');const body=raw.length<=100?raw:(raw.match(/^[^。！？\n]{1,99}[。！？]/u)?.[0]||'');if(record.body.dataset.markdown!==body){record.body.dataset.markdown=body;if(renderer)record.body.innerHTML=renderer.render(body,{images:images()});else record.body.textContent=body;}record.body.hidden=!body;
   }
   const positions=new Map();for(const item of composed.items){const parent=item.parent_key&&liveSummaryRecords.get(item.parent_key)?.children||container,index=positions.get(parent)||0,outer=liveSummaryRecords.get(item.key).outer;if(parent.children[index]!==outer)parent.insertBefore(outer,parent.children[index]||null);positions.set(parent,index+1);}
  }
@@ -364,14 +403,14 @@
  function renderLiveMap(){const session=snapshot?.session_id||'',workspace=snapshot?.workspace,live=workspace?.live||{},graph=workspace?.mind_map;
   if(mapSession!==session){mapSession=session;closeLiveDetail();}
   $('live-map-toggle').disabled=!workspace;$('live-map-toggle').textContent=live.enabled?'暂停':'开启实时总结';
-  const message=!workspace?'当前面板服务尚未提供实时总结；已有录音继续保存。':live.fastError||live.slowError||live.error||(Object.keys(live.reviewSources||{}).length?'待核对转写：'+Object.values(live.reviewSources).map(r=>r.timestamp).join('、'):'');$('live-map-status').textContent=message;$('live-map-status').hidden=!message;$('live-map-title').textContent='AI 会议总结';if(selectedMapNode&&!mapEditor)showMapDetail(selectedMapNode);
+  const message=!workspace?'':live.fastError||live.slowError||live.error||(Object.keys(live.reviewSources||{}).length?'待核对转写：'+Object.values(live.reviewSources).map(r=>r.timestamp).join('、'):'');$('live-map-status').textContent=message;$('live-map-status').hidden=!message;$('live-map-title').textContent='AI 会议总结';if(selectedMapNode&&!mapEditor)showMapDetail(selectedMapNode);
  }
  $('live-map-detail').onclose=()=>{selectedMapNode=null;mapEditor=null;$('live-map-detail').hidden=true;};
  if($('live-map-toggle'))$('live-map-toggle').onclick=async()=>{if(!snapshot?.workspace)return;const session=snapshot.session_id,live=snapshot.workspace.live||{},control=$('live-map-toggle');control.disabled=true;try{const result=await api('/api/live/config',{session_id:session,enabled:!live.enabled,interval_seconds:live.interval_seconds||30});if(result.workspace)acceptWorkspace(session,result.workspace);if(typeof refresh==='function')refresh();}catch(error){$('live-map-status').textContent=error.message;}finally{control.disabled=false;}};
  if($('live-map-fullscreen'))$('live-map-fullscreen').onclick=async()=>{const pane=$('live-map');try{if(document.fullscreenElement)await document.exitFullscreen();else if(pane.requestFullscreen)await pane.requestFullscreen();else pane.classList.toggle('map-expanded');}catch{pane.classList.toggle('map-expanded');}};
  window.addEventListener('conference:web-analysis-status',event=>{const data=event.detail;if(data?.session_id!==snapshot?.session_id)return;if(data.state==='failed'){webQueued=null;requestError={kind:data.kind||'summary',error:data.error||'网页助手未完成此请求，请查看右侧详情。'};render();}else if(data.state==='completed'){webQueued=null;render();}});
  window.addEventListener('conference:selection',()=>{clearAnalysis();profileSavedText='';});
- window.addEventListener('conference:snapshot',e=>{let next=e.detail;if(!next?.session_id)return;if(snapshot?.session_id===next.session_id&&snapshot.workspace&&Number(snapshot.workspace.revision)>Number(next.workspace?.revision??-1))next={...next,workspace:snapshot.workspace};const changed=snapshot?.session_id!==next.session_id,languageChanged=snapshot?.language!==next.language;snapshot=next;if(changed||languageChanged)loadTemplate();render();});
+ window.addEventListener('conference:snapshot',e=>{let next=e.detail;if(!next?.session_id)return;if(snapshot?.session_id===next.session_id&&snapshot.workspace&&Number(snapshot.workspace.revision)>Number(next.workspace?.revision??-1))next={...next,workspace:snapshot.workspace};const changed=snapshot?.session_id!==next.session_id,languageChanged=snapshot?.language!==next.language;snapshot=next;if(changed)templateSelector.value=stored(selectionKey(),'auto');if(changed||languageChanged)loadTemplate();render();});
  window.addEventListener('conference:native-analysis',e=>{const d=e.detail;if(d.session_id!==snapshot?.session_id)return;if(d.type==='analysis-accepted'&&pending?.request_id===d.request_id){clearPending();report={...report,run:{kind:d.kind,state:'starting'}};render();}if(d.type==='analysis-result'){report=d.report;render();saveProfileFallback(d.report);}if(d.type==='analysis-view')setView(d.kind==='question'?'summary':d.kind);if(d.type==='analysis-error'){if(!pending||!d.request_id||pending.request_id===d.request_id)clearPending();requestError={kind:d.kind,error:d.error||'请求失败'};render();}
   if(d.type==='analysis-saved'&&saving?.request_id===d.request_id){const submitted=saving;saving=null;$('native-save').disabled=false;if(!d.ok){$('native-summary-status').textContent=d.error||'保存失败；草稿保留。';$('native-rebase').hidden=false;return;}accepted={...submitted,note_id:d.note_id};if(editing)editing.expected_note_id=d.note_id||editing.expected_note_id;if(editing?.session_id===submitted.session_id&&$('native-report-editor').value===submitted.text){store('conference-summary-draft:'+submitted.session_id,'null');paint('native-report',submitted.text);exitEditor();}else{$('native-summary-status').textContent='已保存提交版本；之后输入的草稿仍保留。';}}
  });
@@ -383,6 +422,6 @@
  splitter(listResizer,{key:'conference-list-width',property:'--meeting-list-width',axis:'x',min:150,max:380,initial:195});
  splitter($('reading-resizer'),{key:'conference-live-share',property:'--live-share',axis:'x',min:30,max:70,initial:55,measure:()=>document.querySelector('.live-workspace').getBoundingClientRect().width});
  splitter($('notebook-column-resizer'),{key:'conference-note-share',property:'--note-share',axis:'y',min:30,max:75,initial:55,measure:()=>document.querySelector('.notebook-layout').getBoundingClientRect().height});
-
+ 
  setView('timeline');
 })();

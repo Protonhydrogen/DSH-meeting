@@ -33,8 +33,9 @@ function renderAsr(d=null){
   if(active&&d.live?.transcriber?.last_error&&current==='qwen3_asr')status+=' · 推理异常，录音继续：'+d.live.transcriber.last_error;
   if(!active&&value==='qwen3_asr')status='讲话中显示草稿，定稿后可按录音区间回听。';
   if($('asr-status').textContent!==status)$('asr-status').textContent=status;
+  if(d && d.live?.asr_partial==='' && liveCaptionState)liveCaptionState.draft='';
   if(d&&typeof captionState==='function')liveCaptionState=captionState(liveCaptionState,d);
-  const showCaption=!!d&&(active||!!liveCaptionState?.final||!!liveCaptionState?.draft);
+  const showCaption=!!d&&active;
   const caption=$('asr-draft'),captionText=$('asr-draft-text');
   caption.hidden=!showCaption;caption.classList.remove('is-empty');
   const final=liveCaptionState?.final||'',draft=liveCaptionState?.draft||'';
@@ -49,12 +50,20 @@ let sid = fragment.get('session') || '', busy = false, lastTranscript = '', last
 const stateNames = {planned:'筹备中（未录音）',starting:'正在加载模型',recording:'● 正在录音',draining:'正在处理剩余音频',closed:'录音已结束',failed:'录音失败',interrupted:'进程已退出'};
 const agentNames = {dsh_native:'DSH 原生 Agent',external:'DSH / 外部 Agent（需保持会话运行）',offline_extractive:'离线规则抽取',cli:'Agent 科研分析',openai_compatible:'模型科研分析'};
 function clock(ms) { const s=Math.max(0,Math.floor((ms||0)/1000)); return (Math.floor(s/60)).toString().padStart(2,'0')+':'+(s%60).toString().padStart(2,'0'); }
-function error(text) { $('error').textContent=text; $('error').classList.toggle('show',!!text); }
+let recordingFailure='', snapshotGeneration=0;
+function error(text) { text=[recordingFailure,text].filter(Boolean).join('\n'); $('error').textContent=text; $('error').classList.toggle('show',!!text); }
 async function api(route, data) {
-  const response = await fetch(route,{method:data?'POST':'GET',headers:{'X-Conference-Token':token,'Content-Type':'application/json'},body:data?JSON.stringify(data):undefined,signal:AbortSignal.timeout(15000)});
+  const request = () => fetch(route,{method:data?'POST':'GET',headers:{'X-Conference-Token':token,'Content-Type':'application/json'},body:data?JSON.stringify(data):undefined,signal:AbortSignal.timeout(route==='/api/start'?30000:15000)});
+  let response;
+  try { response=await request(); }
+  catch(problem){
+    if(data || route.startsWith('/api/caption'))throw problem;
+    await new Promise(resolve=>setTimeout(resolve,300));
+    response=await request();
+  }
   const result=await response.json(); if(!response.ok||result.ok===false) {const error=Error(result.error||'请求失败');error.status=response.status;error.data=result;throw error;} return result;
 }
-function selectSession(value,automatic=false) { if(!automatic)selectionChosen=true; if(sid!==value&&typeof clearMeetingTimeline==='function')clearMeetingTimeline();window.dispatchEvent(new CustomEvent('conference:selection',{detail:{session_id:value}})); if(sid!==value&&typeof resetPlayback==='function'){resetPlayback();clearMeetingMetadata();if(typeof clearReview==='function')clearReview();} if(typeof clearNotebook==='function'&&sid!==value)clearNotebook();if(sid!==value){const loading=document.createElement('div');loading.className='empty';loading.setAttribute('role','status');loading.textContent=value?'正在载入文字记录…':'选择会议后查看文字记录。';$('transcript').replaceChildren(loading);}sid=value; lastTranscript=''; lastNotes=''; const p=new URLSearchParams({token}); if(sid)p.set('session',sid); history.replaceState(null,'','#'+p); if(typeof renderMeetingList==='function')renderMeetingList(); }
+function selectSession(value,automatic=false) { if(!automatic)selectionChosen=true; if(sid!==value){recordingFailure='';snapshotGeneration++;} if(sid!==value&&typeof clearMeetingTimeline==='function')clearMeetingTimeline();window.dispatchEvent(new CustomEvent('conference:selection',{detail:{session_id:value}})); if(sid!==value&&typeof resetPlayback==='function'){resetPlayback();clearMeetingMetadata();if(typeof clearReview==='function')clearReview();} if(typeof clearNotebook==='function'&&sid!==value)clearNotebook();if(sid!==value){const loading=document.createElement('div');loading.className='empty';loading.setAttribute('role','status');loading.textContent=value?'正在载入文字记录…':'选择会议后查看文字记录。';$('transcript').replaceChildren(loading);}sid=value; lastTranscript=''; lastNotes=''; const p=new URLSearchParams({token}); if(sid)p.set('session',sid); history.replaceState(null,'','#'+p); if(typeof renderMeetingList==='function')renderMeetingList(); }
 async function info() {
   const d=await api('/api/info');
   $('capture-source').options[1].disabled=!d.system_audio_available;
@@ -68,7 +77,7 @@ async function info() {
     }else $('asr-backend').value=defaults.backend||'qwen3_asr';
     $('whisper-word-times').checked=defaults.word_timestamps!==false;
     $('qwen-language').value=defaults.qwen_language||'inherit';
-    $('qwen-chunk').value=defaults.qwen_chunk_seconds||2;
+    $('qwen-chunk').value=defaults.qwen_chunk_seconds||1;
     renderAsr();
   }
   captureReady=true;
@@ -141,22 +150,43 @@ function renderNotes(d) {
 }
 
 function queueAutomaticTranslation(d){
-  const id=d.session_id,target=d.meeting_defaults?.defaultTranslationTarget||window.ScientificWorkbench?.transcriptLanguages(d).target;
+  const id=d.session_id,target=window.ScientificWorkbench?.transcriptLanguages(d).target||d.meeting_defaults?.defaultTranslationTarget;
   if(d.meeting_defaults?.defaultEnableTranslation===false)return;
   if(!id||!d.text_translation_available||!d.segments?.length||translationOptOut.has(id)||!['starting','recording','draining','closed'].includes(d.state))return;
   if(d.translation?.enabled&&target&&d.translation.target_language!==target){
     const key=id+':'+target;if(translationAttempts.has(key))return;translationAttempts.add(key);
-    api('/api/translation',{session_id:id,enabled:true,target_language:target,prefer_text:true,automatic:true}).catch(failure=>{if(sid===id)error('自动翻译暂时不可用：'+failure.message);}).finally(()=>{if(sid===id)setTimeout(refresh,0);});return;
+    api('/api/translation',{session_id:id,enabled:true,target_language:target,prefer_text:true,automatic:true}).catch(failure=>{if(sid===id)error('自动翻译暂时不可用：'+failure.message);}).finally(()=>{translationAttempts.delete(key);});return;
   }
   if(d.translation?.enabled||translationAttempts.has(id))return;
   translationAttempts.add(id);
   api('/api/translation',{session_id:id,enabled:true,target_language:target,prefer_text:true,automatic:true}).catch(failure=>{if(sid===id)error('自动翻译暂时不可用：'+failure.message);}).finally(()=>{if(sid===id)setTimeout(refresh,0);});
 }
+let sectionCache=null;
+function restoreSnapshot(packet,base,generation){
+  const d=packet;
+  if(packet._sections){
+    const fields={};
+    if(packet._append){
+      const prior=JSON.parse(base?.fields.segments||'[]');
+      if(prior.length!==packet._append){sectionCache=null;return;}
+      packet.segments=prior.concat(packet.segments);
+    }
+    for(const key of ['segments','translations','notes','workspace','reading_blocks','reading_pages']){
+      if(Object.hasOwn(packet,key))fields[key]=JSON.stringify(packet[key]);
+      else if(base?.fields[key]!==undefined){
+        fields[key]=base.fields[key];
+        d[key]=JSON.parse(fields[key]);
+      }else{sectionCache=null;return;}
+    }
+    sectionCache={session_id:packet.session_id,generation,token:packet._sections,fields};
+  }
+  return d;
+}
 async function refresh() {
   if(refreshing||busy)return;refreshing=true;
   try {
     if(!sid){
-      $('connection').textContent='已连接本地服务 · 就绪';$('state').textContent='待开始';
+      $('start').textContent='开始录音';$('connection').textContent='已连接本地服务 · 就绪';$('state').textContent='待开始';
       $('clock').textContent='00:00 / —';$('counts').textContent='0 / 0';$('output').textContent='';
       $('start').disabled=busy;for(const id of ['stop','turn','talk'])$(id).disabled=true;
       $('capture-source').disabled=busy;$('meeting-language').disabled=busy;renderAsr();
@@ -164,9 +194,15 @@ async function refresh() {
       $('notes').textContent='每轮结束后生成纪要，长发言定期生成临时笔记。';
       $('queue').textContent='等待发言';error('');return;
     }
-    const d=await api('/api/snapshot?session_id='+encodeURIComponent(sid));
-    if(d.session_id!==sid)return;
-
+    const generation=snapshotGeneration;
+    const base=sectionCache?.session_id===sid && sectionCache.generation===generation ? sectionCache : null;
+    const packet=await api('/api/snapshot?session_id='+encodeURIComponent(sid)+'&sections='+(base?.token||'full'));
+    if(packet.session_id!==sid||generation!==snapshotGeneration||busy)return;
+    const d=restoreSnapshot(packet,base,generation);
+    if(!d)return;
+    updateMeetingMetadata(d);
+    
+    if(liveAsr?.session_id===sid && liveAsr.live?.updated_utc>d.live?.updated_utc) d.live={...d.live,asr_partial:liveAsr.live.asr_partial,updated_utc:liveAsr.live.updated_utc};
     const langControl=$('meeting-language');
     if(langControl.dataset.session!==sid){
       langControl.dataset.session=sid;
@@ -174,9 +210,12 @@ async function refresh() {
     }
     const recordedActive=['starting','recording','draining'].includes(d.state);
     const active=recordedActive&&d.recorder_alive;
+    $('start').textContent=recordedActive&&!active?'继续本场录音':'开始录音';
     let state=recordedActive&&!d.recorder_alive?'进程已退出':stateNames[d.state]||d.state;
     if(d.state==='starting'&&d.recorder_alive)state=({opening_microphone:'正在打开麦克风',opening_system_audio:'正在打开系统声音',loading_models:'音源可用 · 加载模型',starting_capture:'正在启动采集'}[d.live.startup_phase]||'正在准备录音');
     if(active)state+=' · '+(d.capture_source==='system'?'系统声音':'麦克风')+' · '+(d.language?.startsWith('zh')?'中文':'英文');
+    if(active&&d.live.model_state==='loading')state+=' · 转写加载中，录音继续';
+    if(active&&d.live.model_state==='retry')state+=' · 转写重试中';
     if($('state').textContent!==state)$('state').textContent=state;
     $('capture-source').disabled=busy||active;$('meeting-language').disabled=busy||active;renderAsr(d);
     const clocks=d.live.clocks||{}; $('clock').textContent=clock(clocks.capture_ms||Math.max(0,...d.segments.map(s=>s.end_ms)))+' / '+Math.max(0,Math.round(((clocks.capture_ms||0)-(clocks.asr_ms||0))/1000))+' 秒';
@@ -218,20 +257,59 @@ async function refresh() {
         if(option)option.textContent=(d.title||d.session_id)+' · '+(stateNames[d.state]||d.state);
       }
     }
-    const warnings=[];if(d.error)warnings.push(d.error);if(recordedActive&&!d.recorder_alive)warnings.push('此会议的录音进程已退出，下面显示的是已保存内容。');if(active&&!d.runner_alive&&d.agent!=='external')warnings.push('纪要后台未运行，请检查 runner.log。');if(d.tasks.dead)warnings.push('部分纪要生成失败，请检查 runner.log。');
+    const warnings=[];
+    if(d.live.model_warning)warnings.push(d.live.model_warning);
+    const audioStats=d.live.audio;
+    if(d.live.totals?.dropped||audioStats?.dropped_blocks){
+      const noGap=audioStats?.gap_ms===0&&audioStats.source_gap_ms===0&&!audioStats.source_overflows;
+      warnings.push(noGap?'队列曾丢块，录音时间轴未报告缺口。请对照录音核对转写。':'音频或转写队列曾丢块，请核对录音和文字记录。');
+      if(d.state==='closed'){
+        let end=0,from=0,to=0;
+        for(const row of d.segments||[]){
+          if(!row.text?.trim()||!Number.isFinite(row.start_ms)||!Number.isFinite(row.end_ms))continue;
+          if(end>0&&row.start_ms-end>to-from){from=end;to=row.start_ms;}
+          end=Math.max(end,row.end_ms);
+        }
+        if(to-from>=30000)warnings.push('转写间隔较长，请回听 '+clock(from)+'–'+clock(to)+'。');
+      }
+    }
+    if(d.error)warnings.push(d.error);if(recordedActive&&!d.recorder_alive)warnings.push('此会议的录音进程已退出，下面显示的是已保存内容。');if(active&&!d.runner_alive&&d.agent!=='external')warnings.push('纪要后台未运行，请检查 runner.log。');if(d.tasks.dead)warnings.push('部分纪要生成失败，请检查 runner.log。');
     error(warnings.join('\n'));
     $('output').textContent='会议：'+sid+' · 文件：'+d.output_dir;
-    updateMeetingMetadata(d);
     updateTimeline(d);if(typeof updateReviewState==='function')updateReviewState(d);renderSegments(d);renderNotes(d);if(typeof showMeetingAssistant==='function')showMeetingAssistant(d);if(typeof showNotebook==='function')showNotebook(d);
     $('connection').textContent='已连接 · 已接收 '+(d.live.audio?.source_blocks||0)+' 个音频块 · 最近更新 '+new Date().toLocaleTimeString();
   } catch(e){error(e.message);$('connection').textContent='连接中断，将自动重试';}
   finally{refreshing=false;}
 }
 async function action(route,payload) {
-  if(busy)return;busy=true;for(const id of ['start','stop','turn','talk'])$(id).disabled=true;
-  let failure;
-  try {const d=await api(route,payload);if(d.session_id&&d.session_id!==sid)selectSession(d.session_id);await info();}
-  catch(e){failure=e.message;}finally{busy=false;$('start').disabled=false;await refresh();if(failure)error(failure);}
+  if(busy)return;
+  const starting=route==='/api/start', stopping=route==='/api/stop';
+  busy=true;snapshotGeneration++;recordingFailure='';error('');
+  for(const id of ['start','stop','turn','talk'])$(id).disabled=true;
+  const since=Date.now();
+  const feedback=()=>{
+    if(!starting&&!stopping)return;
+    const seconds=Math.floor((Date.now()-since)/1000);
+    $('state').textContent=(starting?'正在启动录音':'正在停止录音')+' · '+seconds+' 秒';
+    if(starting)$('start').textContent='正在启动…';
+    if(seconds>=5)$('connection').textContent='等待本地服务确认，请勿重复操作';
+  };
+  feedback(); const timer=setInterval(feedback,1000);
+  try{
+    const d=await api(route,payload);
+    if(d.session_id&&d.session_id!==sid)selectSession(d.session_id);
+    $('state').textContent=starting?'已提交，正在检查音源':stopping?'正在结束录音':$('state').textContent;
+    // Refresh the selected meeting first. Listing history is not part of starting a recorder.
+    info().catch(e=>error('刷新列表失败：'+e.message));
+  }catch(e){
+    recordingFailure=(starting?'启动录音未确认：':stopping?'停止录音未确认：':'操作失败：')+
+      (e.name==='TimeoutError'?'服务响应超时，请先核对录音状态。':e.message);
+    error('');
+  }finally{
+    clearInterval(timer);busy=false;$('start').disabled=false;
+    if(starting)$('start').textContent='开始录音';
+    await refresh();
+  }
 }
 $('history-toggle').onclick=()=>setHistoryOpen(!document.body.classList.contains('history-open'),true);
 document.addEventListener('keydown',event=>{if(event.key==='Escape'&&document.body.classList.contains('history-open')){setHistoryOpen(false);$('history-toggle').focus();}});
@@ -242,15 +320,17 @@ $('start').onclick=()=>{
   // A planned meeting is started in place: reuse its session_id and keep the stored meeting name.
   const planned=Boolean(sid)&&historySessions.get(sid)?.state==='planned';
   const reportTitle=$('title').value.trim();
-  if(!$('qwen-settings').hidden&&!$('qwen-chunk').reportValidity())return;
+  if(!$('qwen-settings').hidden&&!$('qwen-chunk').reportValidity()){
+    recordingFailure='请在录音选项中将流式推理块设为 0.5 至 4 秒。';error('');return;
+  }
   const payload={consent:true,profile_id:$('speaker-profile').value,source:$('capture-source').value,
     asr_backend:$('asr-backend').value||undefined,word_timestamps:$('whisper-word-times').checked,
     qwen_language:$('qwen-language').value,qwen_chunk_seconds:$('qwen-chunk').validity.valid?$('qwen-chunk').valueAsNumber:undefined,
     language:$('meeting-language').value,dsh_auto_summary:document.body.classList.contains('is-embedded')};
-  if(planned){
+  if(planned || historySessions.get(sid)?.state==='interrupted' || (liveAsr?.session_id===sid && !liveAsr.recorder_alive && ['starting','recording','draining'].includes(liveAsr.state))){
     payload.session_id=sid;
     // Carry edited report fields into the started meeting; the meeting name itself is never replaced.
-    if(reportTitle&&reportTitle!=='none'){payload.presenter=$('presenter').value||'none';payload.report_title=reportTitle;}
+    if(planned&&reportTitle&&reportTitle!=='none'){payload.presenter=$('presenter').value||'none';payload.report_title=reportTitle;}
   }else{
     payload.title=$('title').value;payload.report_title=$('title').value||'none';payload.presenter=$('presenter').value||'none';
   }
@@ -313,10 +393,28 @@ $('new-meeting-create').onclick=async()=>{
   finally{newMeetingBusy=false;$('new-meeting-create').disabled=false;}
 };
 window.addEventListener('hashchange',()=>{selectSession(new URLSearchParams(location.hash.slice(1)).get('session')||'');info().then(refresh).catch(e=>error(e.message));});
-info().then(refresh).catch(e=>error(e.message));setInterval(refresh,1000);
+let pollingCaption=false;
+setInterval(async()=>{
+  const current=liveAsr;
+  if(pollingCaption||!current?.recorder_alive||current.session_id!==sid||current.state!=='recording')return;
+  pollingCaption=true;
+  try{
+    const packet=await api('/api/caption?session_id='+encodeURIComponent(sid));
+    if(packet.session_id!==sid || !liveAsr?.recorder_alive || packet.updated_utc<liveAsr.live?.updated_utc)return;
+    renderAsr({...liveAsr,segments:packet.asr_final?[packet.asr_final]:[],live:{...liveAsr.live,...packet}});
+  }catch{/* Full snapshots retain the last caption and report connection status. */}
+  finally{pollingCaption=false;}
+},180);
+async function pollDashboard(){
+  try{if(!captureReady)await info();await refresh();}
+  catch(e){error(e.message);$('connection').textContent='连接中断，将自动重试';}
+  finally{setTimeout(pollDashboard,1500);}
+}
+pollDashboard();
 
 
 $('summary-retry').onclick=()=>{if(sid)action('/api/summary/retry',{session_id:sid});};
 $('save-summary-interval').onclick=()=>action('/api/summary/interval',{session_id:sid,seconds:Number($('summary-interval').value)});
 
 $('summary-overview').onclick=()=>{if(sid)action('/api/summary/overview',{session_id:sid});};
+

@@ -204,8 +204,8 @@ class QwenAsrConfig:
     model: str = "Qwen/Qwen3-ASR-0.6B"
     port: int = 8787
     language: str = "inherit"  # inherit | auto | zh | en
-    chunk_seconds: float = 2.0
-    max_utterance_seconds: float = 20.0
+    chunk_seconds: float = 1.0
+    max_utterance_seconds: float = 8.0
     timeout_seconds: float = 15.0
 
 
